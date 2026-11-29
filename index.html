@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b0b0f" />
+    <meta name="description" content="A voice for people who cannot speak. It listens, suggests replies in your own style, and says the one you tap." />
+    <title>SayForMe</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%230071e3%27/%3E%3Ccircle cx=%2716%27 cy=%2716%27 r=%276%27 fill=%27white%27/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main class="app">
+      <header class="bar">
+        <h1>SayForMe</h1>
+        <span id="source" class="badge" hidden></span>
+        <button id="openProfile" class="ghost" aria-haspopup="dialog">Profile</button>
+      </header>
+
+      <p id="setup" class="notice" hidden>
+        Firebase is not connected yet. Copy <code>.env.example</code> to
+        <code>.env.local</code> and fill it in. Quick phrases and typing still work.
+      </p>
+
+      <section class="heard" aria-live="polite">
+        <p class="label">They said</p>
+        <p id="heard" class="heard-text placeholder">Tap Listen when someone speaks to you.</p>
+        <details class="typed">
+          <summary>Type what they said instead</summary>
+          <form id="heardForm" class="row">
+            <input id="heardInput" type="text" autocomplete="off" placeholder="What did they say?" aria-label="What they said" />
+            <button type="submit">Go</button>
+          </form>
+        </details>
+      </section>
+
+      <section aria-live="polite">
+        <div class="section-head">
+          <p class="label">Tap to say</p>
+          <button id="more" class="ghost small" hidden>More options</button>
+        </div>
+        <div id="replies" class="replies"></div>
+        <p id="status" class="status" role="status"></p>
+      </section>
+
+      <section>
+        <p class="label">Say something else</p>
+        <form id="ownForm" class="row">
+          <input id="ownInput" type="text" autocomplete="off" placeholder="Type words or a full sentence" aria-label="Your own reply" />
+          <button type="button" id="expand" title="Turn keywords into a full sentence">Expand</button>
+          <button type="submit" class="primary">Say</button>
+        </form>
+        <div id="quick" class="chips"></div>
+      </section>
+
+      <p id="said" class="said" hidden></p>
+    </main>
+
+    <footer class="dock">
+      <button id="listen" class="listen">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="listenLabel">Listen</span>
+      </button>
+    </footer>
+
+    <dialog id="profile">
+      <form method="dialog" id="profileForm">
+        <h2>Your profile</h2>
+        <p class="hint">Replies are written in your voice from this. It stays in this browser.</p>
+
+        <label>Name
+          <input name="name" type="text" autocomplete="off" placeholder="Alex" />
+        </label>
+        <label>About you
+          <textarea name="about" rows="3" placeholder="I'm 34, a designer. I lost my voice after surgery. I like football and coffee."></textarea>
+        </label>
+        <label>People and places
+          <textarea name="people" rows="2" placeholder="My wife is Dana. I see Dr. Lee on Tuesdays. I live on Oak Street."></textarea>
+        </label>
+        <label>How you talk
+          <input name="style" type="text" autocomplete="off" placeholder="Short, friendly, a bit of humour" />
+        </label>
+        <div class="grid">
+          <label>Language
+            <select name="locale">
+              <option value="en-US">English</option>
+              <option value="es-ES">Español</option>
+              <option value="ru-RU">Русский</option>
+              <option value="kk-KZ">Қазақша</option>
+              <option value="de-DE">Deutsch</option>
+              <option value="fr-FR">Français</option>
+              <option value="ja-JP">日本語</option>
+            </select>
+          </label>
+          <label>Voice speed
+            <select name="rate">
+              <option value="0.8">Slow</option>
+              <option value="1">Normal</option>
+              <option value="1.2">Fast</option>
+            </select>
+          </label>
+        </div>
+        <label>Where AI runs
+          <select name="mode">
+            <option value="auto">Auto (this device first, then cloud)</option>
+            <option value="device">This device only (private, offline)</option>
+            <option value="cloud">Cloud only</option>
+          </select>
+        </label>
+        <p id="deviceStatus" class="hint"></p>
+        <button type="button" id="download" hidden>Download on-device model</button>
+
+        <div class="actions">
+          <button type="button" id="clearChat" class="ghost">Clear conversation</button>
+          <button type="submit" class="primary">Save</button>
+        </div>
+      </form>
+    </dialog>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

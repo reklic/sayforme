@@ -1,0 +1,99 @@
+# SayForMe
+
+A voice for people who cannot speak.
+
+Someone talks to you. You tap **Listen**. SayForMe shows what they said in large
+text, writes four replies in *your* style using your profile, and says the one
+you tap out loud. Built for the **#BuildHybridAI** hackathon with the
+**Firebase AI Logic hybrid inference SDK**.
+
+**Live demo:** https://sayforme-40c56.web.app (works on phones; on Chrome desktop it can run on-device)
+
+Who it is for: people living with aphasia after a stroke, ALS, cerebral palsy,
+laryngectomy, or any condition that makes speech slow or impossible. Because
+the other person's words are shown as large captions, it also helps people who
+are hard of hearing.
+
+## How it works
+
+1. **Listen.** The browser transcribes the other person live (large captions).
+2. **Suggest.** Firebase AI Logic writes four different replies (yes / no /
+   question / personal) from your profile and the last few turns of the
+   conversation.
+3. **Speak.** Tap a reply and the browser's built-in speech synthesis says it.
+
+You can also type a few keywords and tap **Expand** to get a full sentence in
+your style, or use the instant quick phrases, which need no AI and no network.
+
+## How Firebase AI Logic hybrid inference is used
+
+All AI calls are in [`src/ai.js`](src/ai.js).
+
+| Task | Inference mode | Why |
+| --- | --- | --- |
+| Reply suggestions, keyword expansion (English, Spanish, Japanese, German, French) | `PREFER_ON_DEVICE` | Conversations and the personal profile stay on the device, it works offline, and it costs nothing. On phones and browsers without a local model the SDK falls back to cloud Gemini automatically. |
+| Reply suggestions in other languages | `PREFER_IN_CLOUD` | The on-device model does not support these languages, so the cloud goes first and the local model is the offline fallback. |
+| Audio fallback (browsers without speech recognition) | `ONLY_IN_CLOUD` | On-device models do not accept audio. Cloud Gemini transcribes and suggests replies in one call. |
+| User setting "This device only" | `ONLY_ON_DEVICE` | A privacy mode: nothing leaves the device. |
+
+The badge in the header shows where each answer came from (`On device` or
+`Cloud`) and how long it took, read from `response.inferenceSource`.
+
+Structured output is used on both paths: `responseSchema` in the cloud and
+`responseConstraint` on device. App Check with limited-use tokens protects the
+cloud calls.
+
+## Run it locally
+
+Requirements: Node 20+, a Firebase project.
+
+```bash
+npm install
+npm run dev
+```
+
+### Firebase setup
+
+1. Create a project in the [Firebase console](https://console.firebase.google.com)
+   and add a **Web app**.
+2. Open **AI Logic** and enable the **Gemini Developer API**.
+3. Copy `.env.example` to `.env.local` and paste the web app config values into it.
+   `.env.local` is git-ignored, so no keys are committed.
+4. **App Check**
+   - Local development: run `npm run dev`, open the browser console, copy the
+     App Check debug token it prints, and add it under
+     *App Check → Apps → Manage debug tokens*.
+   - Hosted: create a reCAPTCHA Enterprise score-based site key for your
+     domain, register it under *App Check → Apps*, and put the site key in
+     `.env.local` as `VITE_RECAPTCHA_SITE_KEY`.
+   - Then enforce App Check for Firebase AI Logic.
+
+### On-device model (Chrome on desktop)
+
+On-device inference needs Chrome 139+ on desktop. Enable
+`chrome://flags/#prompt-api-for-gemini-nano-multimodal-input`, restart Chrome,
+then open **Profile** in the app and tap **Download on-device model**.
+On phones the same code runs through the cloud.
+
+### Deploy
+
+```bash
+npm run build
+npx firebase-tools deploy --only hosting
+```
+
+## Privacy
+
+The profile is stored only in this browser (`localStorage`). There is no
+account and no database. Conversation history lives in memory and is gone when
+the tab closes. Note that the browser's own speech recognition may use the
+browser vendor's speech service.
+
+## Tech
+
+Vanilla JavaScript, Vite, Firebase AI Logic (`firebase/ai`), Firebase App
+Check, Web Speech API. No backend.
+
+## License
+
+[MIT](LICENSE)

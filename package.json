@@ -1,0 +1,19 @@
+{
+  "name": "sayforme",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A voice for people who cannot speak: listens, suggests personalised replies with hybrid on-device/cloud AI, and speaks the one you tap.",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "firebase": "^13.4.0"
+  },
+  "devDependencies": {
+    "vite": "^8.4.0"
+  }
+}
