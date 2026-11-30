@@ -99,3 +99,17 @@ export function kokoroSpeak(text, voice, speed = 1, { isStale } = {}) {
   pump();
   return job.promise;
 }
+
+/**
+ * How long this device takes to speak a short sentence, in milliseconds.
+ * The first run is a warm-up (it compiles the model) and is not counted.
+ * Phones can need many seconds per sentence, or never finish; the caller then
+ * uses the standard device voice so the user is not left waiting in silence.
+ */
+export async function kokoroSpeed(voice) {
+  const model = await loadKokoro();
+  await model.generate("Hello.", { voice });
+  const started = performance.now();
+  await model.generate("Hello there, nice to meet you.", { voice });
+  return Math.round(performance.now() - started);
+}

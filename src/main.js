@@ -50,7 +50,21 @@ const KOKORO_VOICES = [
   ["bm_george", "George (British)"],
 ];
 const kokoro = () => import("./kokoro.js");
-let kokoroState = "idle"; // "idle" | "loading" | "ready" | "failed"
+let kokoroState = "idle"; // "idle" | "loading" | "ready" | "slow" | "failed"
+// A voice for conversation has to answer quickly. Slower than this for one short
+// sentence, or no answer at all within the time limit, and this device cannot
+// run the natural voice usefully: the standard device voice is used instead.
+const KOKORO_TOO_SLOW_MS = 2000;
+const KOKORO_CHECK_LIMIT_MS = 20000;
+const KOKORO_SENTENCE_LIMIT_MS = 6000;
+const after = (ms, value) => new Promise((resolve) => setTimeout(resolve, ms, value));
+
+function kokoroTooSlow(detail) {
+  kokoroState = "slow";
+  console.warn(`[SayForMe] On-device voice is too slow here (${detail}); using the device voice.`);
+  voiceNote("The natural voice is too slow on this device for a live conversation, so the standard voice is used here.");
+  updatePreviewButton();
+}
 let kokoroRetryAt = 0; // after a failed load, wait before trying again
 
 // A made-up person, so the app can be tried without typing anything personal.
@@ -239,7 +253,7 @@ function voiceNote(text) {
 
 /** Download and start the on-device voice model (first use only). */
 async function prepareKokoro() {
-  if (kokoroState === "loading" || kokoroState === "ready" || Date.now() < kokoroRetryAt) return;
+  if (["loading", "ready", "slow"].includes(kokoroState) || Date.now() < kokoroRetryAt) return;
   kokoroState = "loading";
   updatePreviewButton();
   voiceNote("Getting the natural voice ready on this device (one-time download)…");
@@ -250,6 +264,9 @@ async function prepareKokoro() {
     );
     await mod.loadKokoro();
     stop();
+    voiceNote("Checking how fast the natural voice runs on this device…");
+    const ms = await Promise.race([mod.kokoroSpeed(KOKORO_VOICES[0][0]), after(KOKORO_CHECK_LIMIT_MS, Infinity)]);
+    if (ms > KOKORO_TOO_SLOW_MS) return kokoroTooSlow(ms === Infinity ? "no result in time" : `${ms} ms per sentence`);
     kokoroState = "ready";
     voiceNote("The natural voice is ready. It runs on this device, with no usage limit.");
     updatePreviewButton();
@@ -295,12 +312,12 @@ async function voiceOut(text, { voice, locale, rate, style, onEnd }) {
   const deviceVoice = (voiceURI) => speak(text, locale, rate, { voiceURI, onEnd: done });
 
   // On-device neural voice. The sentence is generated when it is asked for and
-  // then spoken with the chosen voice, however long that takes on this device.
-  // A device voice is used only while the model is still downloading (first
-  // use) or if it fails outright, so the user is never left without a voice.
+  // spoken with the chosen voice. A device voice is used while the model is
+  // still downloading (first use), if it fails, or on a device that turns out
+  // to be too slow for it, so the user is never left without a voice.
   if (voice.startsWith("kokoro:")) {
     if (kokoroState !== "ready") {
-      prepareKokoro();
+      prepareKokoro(); // does nothing if the voice was found too slow for this device
       return deviceVoice("");
     }
     unlockAudio(); // must happen inside the tap, before the first await
@@ -308,8 +325,15 @@ async function voiceOut(text, { voice, locale, rate, style, onEnd }) {
     // Say so if the voice needs a moment, so a typed sentence never seems ignored.
     const note = setTimeout(() => id === speakId && setStatus("Preparing the voice…"), 400);
     try {
-      const audio = await kokoroAudio(text, voice.slice(7), rate, { isStale: () => id !== speakId });
+      const job = kokoroAudio(text, voice.slice(7), rate, { isStale: () => id !== speakId });
+      job.catch(() => {});
+      const audio = await Promise.race([job, after(KOKORO_SENTENCE_LIMIT_MS, null)]);
       if (id !== speakId) return;
+      if (!audio) {
+        // No speech after several seconds: never leave the user waiting in silence.
+        kokoroTooSlow("a sentence took too long");
+        return deviceVoice("");
+      }
       await playSamples(audio.samples, audio.sampleRate, { onEnd: done });
       if ($("status").textContent === "Preparing the voice…") setStatus("");
     } catch (err) {
@@ -661,13 +685,13 @@ function fillVoices(selected = $("voice").value) {
 
 /** The button next to the voice list: Download until the chosen voice is on the device, then Preview. */
 function updatePreviewButton() {
-  const needsDownload = $("voice").value.startsWith("kokoro:") && kokoroState !== "ready";
+  const needsDownload = $("voice").value.startsWith("kokoro:") && !["ready", "slow"].includes(kokoroState);
   $("preview").textContent = !needsDownload ? "Preview" : kokoroState === "loading" ? "Downloading…" : "Download";
   $("preview").disabled = needsDownload && kokoroState === "loading";
 }
 
 async function previewVoice() {
-  if ($("voice").value.startsWith("kokoro:") && kokoroState !== "ready") {
+  if ($("voice").value.startsWith("kokoro:") && !["ready", "slow"].includes(kokoroState)) {
     kokoroRetryAt = 0; // an explicit request may retry straight away
     await prepareKokoro(); // Download: nothing is spoken until the voice is on the device
     return;
