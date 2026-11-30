@@ -305,14 +305,20 @@ async function voiceOut(text, { voice, locale, rate, style, onEnd }) {
     }
     unlockAudio(); // must happen inside the tap, before the first await
     primeSpeech(); // keeps the device voice available if generation fails
+    // Say so if the voice needs a moment, so a typed sentence never seems ignored.
+    const note = setTimeout(() => id === speakId && setStatus("Preparing the voice…"), 400);
     try {
       const audio = await kokoroAudio(text, voice.slice(7), rate, { isStale: () => id !== speakId });
       if (id !== speakId) return;
-      playSamples(audio.samples, audio.sampleRate, { onEnd: done });
+      await playSamples(audio.samples, audio.sampleRate, { onEnd: done });
+      if ($("status").textContent === "Preparing the voice…") setStatus("");
     } catch (err) {
       if (id !== speakId) return; // superseded by a newer sentence
       console.warn("[SayForMe] On-device voice failed, using a device voice.", err);
+      setStatus(`The natural voice could not speak this (${String(err?.message || err).slice(0, 140)}), so the device voice did.`);
       deviceVoice("");
+    } finally {
+      clearTimeout(note);
     }
     return;
   }
@@ -412,12 +418,16 @@ function say(text, button) {
   }
   for (const other of $("replies").children) other.classList.remove("spoken", "speaking");
   button?.classList.add("spoken", "speaking");
+  $("said").classList.add("speaking");
   voiceOut(text, {
     voice: profile.voice,
     locale: profile.locale,
     rate: Number(profile.rate),
     style: profile.style,
-    onEnd: () => button?.classList.remove("speaking"),
+    onEnd: () => {
+      button?.classList.remove("speaking");
+      if (lastSaid === text) $("said").classList.remove("speaking");
+    },
   });
   history.push({ who: "me", text });
   lastSaid = text;

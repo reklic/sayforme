@@ -194,7 +194,9 @@ export function unlockAudio() {
   const Ctx = self.AudioContext || self.webkitAudioContext;
   if (!Ctx) return null;
   audioCtx ||= new Ctx();
-  if (audioCtx.state === "suspended") audioCtx.resume();
+  // "suspended" before the first tap; "interrupted" on iPhones after the
+  // microphone or another app has used audio. Both need a resume from a tap.
+  if (audioCtx.state !== "running") audioCtx.resume().catch(() => {});
   return audioCtx;
 }
 
@@ -327,9 +329,11 @@ export async function playGenerated(bytes, { onEnd } = {}) {
 }
 
 /** Play raw float samples (what the on-device voice model produces). */
-export function playSamples(samples, sampleRate, { onEnd } = {}) {
+export async function playSamples(samples, sampleRate, { onEnd } = {}) {
   const ctx = unlockAudio();
   if (!ctx) throw new Error("This browser cannot play generated audio.");
+  if (ctx.state !== "running") await ctx.resume().catch(() => {});
+  if (ctx.state !== "running") throw new Error(`the browser is blocking audio playback (${ctx.state})`);
   stopAudio();
   const buffer = ctx.createBuffer(1, samples.length, sampleRate);
   buffer.copyToChannel(samples, 0);
