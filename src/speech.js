@@ -55,7 +55,8 @@ export function listen(lang, { onInterim, onEnd, onError }) {
 
 /**
  * Raw audio capture for browsers without speech recognition.
- * Returns { stop() }; onEnd({ base64, mimeType }) is called after stop().
+ * Returns { stop(), abort() }: stop sends what was recorded, abort discards it.
+ * onEnd({ base64, mimeType }) is called after stop(), onEnd(null) after abort().
  */
 export async function record({ onEnd, onError, maxMs = 20000 }) {
   let stream;
@@ -67,10 +68,12 @@ export async function record({ onEnd, onError, maxMs = 20000 }) {
   }
   const rec = new MediaRecorder(stream);
   const chunks = [];
+  let discard = false;
   rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
   rec.onstop = async () => {
     stream.getTracks().forEach((t) => t.stop());
     clearTimeout(timer);
+    if (discard) return onEnd(null);
     const blob = new Blob(chunks, { type: rec.mimeType });
     if (!blob.size) return onEnd(null);
     const bytes = new Uint8Array(await blob.arrayBuffer());
@@ -82,7 +85,14 @@ export async function record({ onEnd, onError, maxMs = 20000 }) {
   };
   rec.start();
   const timer = setTimeout(() => rec.state === "recording" && rec.stop(), maxMs);
-  return { stop: () => rec.state === "recording" && rec.stop() };
+  const stop = () => rec.state === "recording" && rec.stop();
+  return {
+    stop,
+    abort: () => {
+      discard = true; // throw away what was recorded
+      stop();
+    },
+  };
 }
 
 // Voices that ship with operating systems as jokes, effects, or robotic
@@ -148,13 +158,16 @@ export function primeSpeech() {
 }
 
 /**
- * Say text out loud. `voiceURI` is the voice the user chose; without it the most
- * natural voice for the language is used. onStart/onEnd let the interface show
- * that the device is speaking. onEnd always fires once, even on browsers that
- * drop the end event.
+ * Say text out loud with a voice on the device. `voiceURI` is the voice the
+ * user chose; without it the most natural voice for the language is used.
+ * onEnd always fires exactly once, even on browsers that drop the end event.
+ * onFail fires first if the browser reports that it could not speak.
  */
-export function speak(text, lang, rate = 1, { voiceURI, onStart, onEnd } = {}) {
-  if (!canSpeak || !text) return onEnd?.();
+export function speak(text, lang, rate = 1, { voiceURI, onEnd, onFail } = {}) {
+  if (!canSpeak || !text) {
+    onFail?.();
+    return onEnd?.();
+  }
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
   u.lang = lang;
@@ -169,9 +182,12 @@ export function speak(text, lang, rate = 1, { voiceURI, onStart, onEnd } = {}) {
   // Rough upper bound on speaking time, in case the end event never arrives.
   const guard = setTimeout(finish, 2500 + (text.length * 110) / rate);
   primed = true; // a real utterance unlocks speech just as well
-  u.onstart = () => onStart?.();
   u.onend = finish;
-  u.onerror = finish;
+  u.onerror = (e) => {
+    // "canceled" and "interrupted" mean something newer replaced this sentence.
+    if (!done && e.error && e.error !== "canceled" && e.error !== "interrupted") onFail?.();
+    finish();
+  };
   const voices = voicesFor(lang);
   const voice = voices.find((v) => v.voiceURI === voiceURI) || voices[0];
   if (voice) u.voice = voice;
@@ -181,76 +197,55 @@ export function speak(text, lang, rate = 1, { voiceURI, onStart, onEnd } = {}) {
 // Some browsers load voices lazily; touching the list early warms it up.
 if (canSpeak) speechSynthesis.getVoices();
 
-// ---------- playback of generated audio (Gemini voices) ----------
+// ---------- playback of generated audio (on-device and Gemini voices) ----------
 
 let audioCtx = null;
-let playing = null;
 
 /**
  * Create or resume the audio context. Call this directly inside a tap handler,
  * before any await: phones only allow audio that starts from a user gesture.
+ * The context is "suspended" before the first tap and "interrupted" on iPhones
+ * after the microphone or another app has used audio; both need a resume.
  */
 export function unlockAudio() {
   const Ctx = self.AudioContext || self.webkitAudioContext;
   if (!Ctx) return null;
   audioCtx ||= new Ctx();
-  // "suspended" before the first tap; "interrupted" on iPhones after the
-  // microphone or another app has used audio. Both need a resume from a tap.
   if (audioCtx.state !== "running") audioCtx.resume().catch(() => {});
   return audioCtx;
 }
 
-export function stopAudio() {
-  try {
-    playing?.stop();
-  } catch {
-    /* already stopped */
-  }
-  playing = null;
+/** Resolves once audio can really be heard; throws if the browser is blocking it. */
+export async function audioRunning() {
+  const ctx = unlockAudio();
+  if (!ctx) throw new Error("this browser cannot play generated audio");
+  if (ctx.state !== "running") await ctx.resume().catch(() => {});
+  if (ctx.state !== "running") throw new Error(`the browser is blocking audio playback (${ctx.state})`);
 }
 
 /**
- * Plays raw PCM audio (16-bit little-endian, mono) as it streams in.
- * push(bytes) schedules each chunk right after the previous one; end() says no
- * more is coming; onEnd fires when the last chunk has finished playing.
+ * The one player for generated speech. push(samples, sampleRate) schedules a
+ * piece of audio right after the previous one, so a streamed sentence starts
+ * before it is complete. end() says no more is coming. stop() cuts it off.
+ * onEnd fires exactly once: when the last piece has played, or on stop().
+ * push() throws if the browser is not letting audio play, so the caller can
+ * hand the sentence to a device voice instead of "playing" into silence.
  */
-export function createPcmPlayer({ sampleRate = 24000, onEnd } = {}) {
-  const ctx = unlockAudio();
-  if (!ctx) throw new Error("This browser cannot play generated audio.");
-  stopAudio();
+export function createPlayer({ onEnd } = {}) {
+  const ctx = audioCtx;
   const sources = new Set();
   let nextTime = 0;
-  let leftover = null; // a chunk can end in the middle of a 2-byte sample
   let ended = false;
-  let stopped = false;
   let finished = false;
-
   const finish = () => {
     if (finished) return;
     finished = true;
-    if (playing === player) playing = null;
     onEnd?.();
   };
-  const maybeFinish = () => ended && !sources.size && finish();
-
-  const player = {
-    push(bytes) {
-      if (stopped) return;
-      if (leftover) {
-        const joined = new Uint8Array(leftover.length + bytes.length);
-        joined.set(leftover);
-        joined.set(bytes, leftover.length);
-        bytes = joined;
-        leftover = null;
-      }
-      if (bytes.length % 2) {
-        leftover = bytes.slice(-1);
-        bytes = bytes.slice(0, -1);
-      }
-      if (!bytes.length) return;
-      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const samples = new Float32Array(bytes.length / 2);
-      for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
+  return {
+    push(samples, sampleRate) {
+      if (finished || !samples.length) return;
+      if (!ctx || ctx.state !== "running") throw new Error(`the browser is blocking audio playback (${ctx?.state || "no audio"})`);
       const buffer = ctx.createBuffer(1, samples.length, sampleRate);
       buffer.copyToChannel(samples, 0);
       const source = ctx.createBufferSource();
@@ -258,7 +253,7 @@ export function createPcmPlayer({ sampleRate = 24000, onEnd } = {}) {
       source.connect(ctx.destination);
       source.onended = () => {
         sources.delete(source);
-        maybeFinish();
+        if (ended && !sources.size) finish();
       };
       nextTime = Math.max(nextTime, ctx.currentTime + 0.03);
       source.start(nextTime);
@@ -267,10 +262,9 @@ export function createPcmPlayer({ sampleRate = 24000, onEnd } = {}) {
     },
     end() {
       ended = true;
-      maybeFinish();
+      if (!sources.size) finish();
     },
     stop() {
-      stopped = true;
       for (const source of sources) {
         source.onended = null;
         try {
@@ -283,79 +277,48 @@ export function createPcmPlayer({ sampleRate = 24000, onEnd } = {}) {
       finish();
     },
   };
-  playing = player;
-  return player;
-}
-
-/** Play a complete WAV file. onEnd fires when playback finishes or is stopped. */
-export async function playWav(wav, { onEnd } = {}) {
-  const ctx = unlockAudio();
-  if (!ctx) throw new Error("This browser cannot play generated audio.");
-  const buffer = await ctx.decodeAudioData(wav.slice(0)); // decode a copy so the original can be cached
-  stopAudio();
-  const source = ctx.createBufferSource();
-  source.buffer = buffer;
-  source.connect(ctx.destination);
-  const handle = {
-    stop() {
-      source.onended = null;
-      try {
-        source.stop();
-      } catch {
-        /* already stopped */
-      }
-      if (playing === handle) playing = null;
-      onEnd?.();
-    },
-  };
-  source.onended = () => {
-    if (playing === handle) playing = null;
-    onEnd?.();
-  };
-  playing = handle;
-  source.start();
 }
 
 /**
- * Play audio bytes from the voice model, whichever form they arrive in:
- * a WAV file (starts with "RIFF") or headerless 16-bit PCM.
+ * Returns a function that turns chunks of 16-bit little-endian PCM into float
+ * samples. A chunk can end in the middle of a 2-byte sample; the odd byte is
+ * carried over to the next chunk.
  */
-export async function playGenerated(bytes, { onEnd } = {}) {
-  const isWav = bytes.length > 12 && String.fromCharCode(...bytes.subarray(0, 4)) === "RIFF";
-  if (isWav) return playWav(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), { onEnd });
-  const player = createPcmPlayer({ onEnd });
-  player.push(bytes);
-  player.end();
+export function pcm16Decoder() {
+  let carry = null;
+  return (bytes) => {
+    if (carry) {
+      const joined = new Uint8Array(carry.length + bytes.length);
+      joined.set(carry);
+      joined.set(bytes, carry.length);
+      bytes = joined;
+      carry = null;
+    }
+    if (bytes.length % 2) {
+      carry = bytes.slice(-1);
+      bytes = bytes.subarray(0, bytes.length - 1);
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const samples = new Float32Array(bytes.length / 2);
+    for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
+    return samples;
+  };
 }
 
-/** Play raw float samples (what the on-device voice model produces). */
-export async function playSamples(samples, sampleRate, { onEnd } = {}) {
-  const ctx = unlockAudio();
-  if (!ctx) throw new Error("This browser cannot play generated audio.");
-  if (ctx.state !== "running") await ctx.resume().catch(() => {});
-  if (ctx.state !== "running") throw new Error(`the browser is blocking audio playback (${ctx.state})`);
-  stopAudio();
-  const buffer = ctx.createBuffer(1, samples.length, sampleRate);
-  buffer.copyToChannel(samples, 0);
-  const source = ctx.createBufferSource();
-  source.buffer = buffer;
-  source.connect(ctx.destination);
-  const handle = {
-    stop() {
-      source.onended = null;
-      try {
-        source.stop();
-      } catch {
-        /* already stopped */
-      }
-      if (playing === handle) playing = null;
-      onEnd?.();
-    },
-  };
-  source.onended = () => {
-    if (playing === handle) playing = null;
-    onEnd?.();
-  };
-  playing = handle;
-  source.start();
+/**
+ * Audio from a non-streaming voice call is either a WAV file or headerless PCM.
+ * Returns the PCM bytes and the sample rate either way.
+ */
+export function readWav(bytes, fallbackRate = 24000) {
+  const tag = (at) => String.fromCharCode(...bytes.subarray(at, at + 4));
+  if (bytes.length < 44 || tag(0) !== "RIFF" || tag(8) !== "WAVE") return { pcm: bytes, sampleRate: fallbackRate };
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let sampleRate = fallbackRate;
+  for (let at = 12; at + 8 <= bytes.length; ) {
+    const size = view.getUint32(at + 4, true);
+    if (tag(at) === "fmt ") sampleRate = view.getUint32(at + 12, true);
+    if (tag(at) === "data") return { pcm: bytes.subarray(at + 8, Math.min(bytes.length, at + 8 + size)), sampleRate };
+    at += 8 + size + (size % 2);
+  }
+  return { pcm: bytes.subarray(44), sampleRate };
 }

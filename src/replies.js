@@ -5,9 +5,9 @@
 // find "yes" or "no" at a glance without reading all four.
 export const REPLY_KINDS = ["yes", "no", "ask", "me", "say"];
 
-/** Did a request fail because a usage limit was reached? */
+/** Did a cloud request fail because a usage limit was reached? */
 export const isQuotaError = (err) =>
-  /\b429\b|quota|RESOURCE_EXHAUSTED/i.test(String(err?.message || err));
+  /\b429\b|RESOURCE_EXHAUSTED|exceeded your current quota/i.test(String(err?.message || err));
 
 /** Parse a JSON object out of model output, tolerating code fences and stray text. */
 export function parseJson(text) {
@@ -68,9 +68,22 @@ export function completedReplies(partialJson) {
 }
 
 // Words that open a question which cannot be answered with yes or no.
-const OPEN_QUESTION = /^(?:(?:hi|hello|hey|so|and|ok|okay|well)[\s,!.]+)*(what|who|whom|whose|where|when|why|how|which|qué|quién|cómo|cuándo|dónde|por qué|cuál|что|кто|где|когда|как|почему|сколько|какой|какая|какие)(?=[\s?,.!'’]|$)/i;
+const QUESTION_WORDS = [
+  "what", "who", "whom", "whose", "where", "when", "why", "how", "which",
+  "qué", "quién", "cómo", "cuándo", "dónde", "por qué", "cuál",
+  "что", "кто", "где", "когда", "как", "почему", "сколько", "какой", "какая", "какие",
+  "was", "wer", "wo", "wann", "warum", "wie", "welche", "welcher", "welches",
+  "quoi", "qui", "où", "quand", "pourquoi", "comment", "quel", "quelle", "combien",
+].join("|");
+const OPEN_QUESTION = new RegExp(`^(?:${QUESTION_WORDS})(?=[\\s?,.!'’]|$)`, "i");
+// Offers phrased as questions: these can be accepted or declined.
+const OFFER = /^(?:how|what) about\b|^why don[’']t (?:we|you)\b/i;
 
-export const isOpenQuestion = (heard) => OPEN_QUESTION.test(heard.trim());
+export function isOpenQuestion(heard) {
+  // Skip opening punctuation ("¿Cómo…") and greetings ("Hi, what's…").
+  const text = heard.trim().replace(/^[¿¡"'“‘\s]+/, "").replace(/^(?:(?:hi|hello|hey|so|and|ok|okay|well)[\s,!.]+)+/i, "");
+  return OPEN_QUESTION.test(text) && !OFFER.test(text);
+}
 
 /**
  * Guard the labels against two known mistakes of small models:

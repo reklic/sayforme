@@ -56,9 +56,17 @@ test("parseJson tolerates code fences and surrounding text", () => {
 });
 
 test("isOpenQuestion recognises open questions in several languages", () => {
-  for (const q of ["What is your name?", "hi what's your name", "hey, how are you", "How old are you", "Сколько тебе лет?", "¿cómo estás?".slice(1)])
+  for (const q of [
+    "What is your name?", "hi what's your name", "hey, how are you", "How old are you",
+    "Сколько тебе лет?", "¿Cómo estás?", "Wie heißt du?", "Comment tu t'appelles ?",
+  ])
     assert.equal(isOpenQuestion(q), true, q);
   for (const q of ["Do you want a coffee?", "Is it cold outside?", "However you like", "Nice weather today"])
+    assert.equal(isOpenQuestion(q), false, q);
+});
+
+test("isOpenQuestion treats offers phrased as questions as offers", () => {
+  for (const q of ["How about a coffee?", "What about lunch tomorrow?", "Why don't we sit outside?"])
     assert.equal(isOpenQuestion(q), false, q);
 });
 
@@ -80,4 +88,6 @@ test("isQuotaError spots usage-limit failures", () => {
   assert.equal(isQuotaError(new Error("[429 ] You exceeded your current quota")), true);
   assert.equal(isQuotaError(new Error("RESOURCE_EXHAUSTED")), true);
   assert.equal(isQuotaError(new Error("Failed to fetch")), false);
+  // The word alone is not enough: an on-device error may mention a storage quota.
+  assert.equal(isQuotaError(new Error("QuotaExceededError: the device is out of storage quota")), false);
 });

@@ -33,7 +33,9 @@ your style, or use the instant quick phrases, which need no AI and no network.
 
 ## How Firebase AI Logic hybrid inference is used
 
-All AI calls are in [`src/ai.js`](src/ai.js).
+All AI calls are in [`src/ai.js`](src/ai.js). How a sentence gets spoken, and what
+happens when a voice fails, is in [`src/voice.js`](src/voice.js): the rule there is
+that once a sentence is asked for, the user hears it.
 
 | Task | Inference mode | Why |
 | --- | --- | --- |
@@ -131,8 +133,8 @@ the page has to be loaded first.
 npm test
 ```
 
-Unit tests cover the code that parses streamed model output and guards the
-reply labels (`src/replies.js`).
+Unit tests cover the code that parses streamed model output, guards the
+reply labels and recognises usage-limit errors (`src/replies.js`).
 
 ## Tech
 

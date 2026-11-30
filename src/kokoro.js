@@ -7,16 +7,13 @@ const MODEL_ID = "onnx-community/Kokoro-82M-v1.0-ONNX";
 
 let tts = null;
 let loading = null;
-// The model handles one sentence at a time. Speech is generated when the user
-// asks for it, never ahead of time. If they ask for another sentence while one
-// is still being generated, the newest goes first and older ones that are no
-// longer wanted are skipped.
-const waiting = [];
-const jobs = new Map(); // key -> job, for sentences waiting or running
-let busy = false;
 const listeners = new Set();
 
-export const kokoroReady = () => !!tts;
+// The model speaks one sentence at a time, and only when asked. If another
+// sentence is asked for while one is being generated, it waits in a single
+// "wanted next" slot; anything that was waiting there is dropped.
+let running = false;
+let wanted = null;
 
 /** Call fn(fraction 0..1) while the model downloads. Returns an unsubscribe function. */
 export function onKokoroProgress(fn) {
@@ -57,47 +54,33 @@ export function loadKokoro() {
 }
 
 async function pump() {
-  if (busy) return;
-  busy = true;
-  while (waiting.length) {
-    const job = waiting.shift();
+  if (running) return;
+  running = true;
+  while (wanted) {
+    const job = wanted;
+    wanted = null;
     try {
-      if (job.isStale?.()) throw new Error("no longer needed");
       const model = await loadKokoro();
       const audio = await model.generate(job.text, { voice: job.voice, speed: job.speed });
       job.resolve({ samples: audio.audio, sampleRate: audio.sampling_rate });
     } catch (err) {
       job.reject(err);
-    } finally {
-      jobs.delete(job.key);
     }
   }
-  busy = false;
+  running = false;
 }
 
 /**
- * Generate speech for a sentence the user wants to hear now.
- * Returns a promise of { samples: Float32Array, sampleRate }.
- * `isStale()` should return true once the sentence is no longer wanted.
+ * Generate speech for the sentence the user wants to hear now.
+ * Returns a promise of { samples: Float32Array, sampleRate }. It rejects if a
+ * newer sentence was asked for before this one got its turn.
  */
-export function kokoroSpeak(text, voice, speed = 1, { isStale } = {}) {
-  const key = `${voice}|${speed}|${text}`;
-  const existing = jobs.get(key);
-  if (existing) {
-    existing.isStale = isStale; // asked for again: it is wanted
-    const at = waiting.indexOf(existing);
-    if (at > 0) waiting.unshift(...waiting.splice(at, 1));
-    return existing.promise;
-  }
-  const job = { key, text, voice, speed, isStale };
-  job.promise = new Promise((resolve, reject) => {
-    job.resolve = resolve;
-    job.reject = reject;
+export function kokoroSpeak(text, voice, speed = 1) {
+  return new Promise((resolve, reject) => {
+    wanted?.reject(new Error("replaced by a newer sentence"));
+    wanted = { text, voice, speed, resolve, reject };
+    pump();
   });
-  jobs.set(key, job);
-  waiting.unshift(job); // newest request first
-  pump();
-  return job.promise;
 }
 
 /**

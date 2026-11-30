@@ -8,6 +8,9 @@
 //
 // In Auto mode a failed request is retried once on the other side: a cloud
 // quota error goes to the on-device model, an on-device error goes to the cloud.
+//
+// Speech (streamSpeech, synthesizeSpeech) uses a Gemini TTS model, cloud only.
+// How a sentence gets spoken, and what happens when that fails, is in voice.js.
 
 import { initializeApp } from "firebase/app";
 import { initializeAppCheck, ReCaptchaEnterpriseProvider } from "firebase/app-check";
@@ -23,10 +26,37 @@ import {
 import { firebaseConfig, recaptchaEnterpriseSiteKey } from "./firebase-config.js";
 import { REPLY_KINDS, cleanReplies, completedReplies, fixKinds, isQuotaError, parseJson } from "./replies.js";
 
-export { REPLY_KINDS };
-
 // Give up on a cloud request after this long instead of the SDK default of 3 minutes.
+// The SDK stops this clock when the response starts, so streams are also
+// watched for going quiet (see quietGuard).
 const REQUEST_TIMEOUT_MS = 15000;
+const STREAM_QUIET_MS = 20000;
+
+/**
+ * Pass a stream through, but fail if it goes quiet: a response that starts and
+ * then stalls would otherwise leave the user waiting for ever.
+ */
+async function* quietGuard(stream, ms) {
+  const iterator = stream[Symbol.asyncIterator]();
+  try {
+    while (true) {
+      let timer;
+      const quiet = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("The response timed out.")), ms);
+      });
+      let step;
+      try {
+        step = await Promise.race([iterator.next(), quiet]);
+      } finally {
+        clearTimeout(timer);
+      }
+      if (step.done) return;
+      yield step.value;
+    }
+  } finally {
+    iterator.return?.().catch?.(() => {});
+  }
+}
 
 // Languages the Chrome on-device model can read and write.
 const ON_DEVICE_LANGS = ["en", "es", "ja", "de", "fr"];
@@ -96,7 +126,7 @@ export async function deviceModelStatus(lang = "en") {
 }
 
 let keepAlive = null; // an open session keeps the model in memory between requests
-let warming = null;
+const warming = new Map(); // language -> warm-up in progress
 const warmedFor = new Set();
 
 /**
@@ -111,7 +141,8 @@ const warmedFor = new Set();
 export function warmUpDeviceModel(lang = "en") {
   const l = ON_DEVICE_LANGS.includes(lang) ? lang : "en";
   if (warmedFor.has(l)) return Promise.resolve(true);
-  warming ||= (async () => {
+  if (warming.has(l)) return warming.get(l);
+  const run = (async () => {
     if ((await deviceModelStatus(l)) !== "available") return false;
     try {
       const session = await self.LanguageModel.create({
@@ -131,10 +162,9 @@ export function warmUpDeviceModel(lang = "en") {
     } catch {
       return false;
     }
-  })().finally(() => {
-    warming = null;
-  });
-  return warming;
+  })().finally(() => warming.delete(l));
+  warming.set(l, run);
+  return run;
 }
 
 /**
@@ -353,7 +383,7 @@ async function streamReplies(model, prompt, heard, profile, onPartial) {
   let source;
   let response = null;
   try {
-    for await (const chunk of result.stream) {
+    for await (const chunk of quietGuard(result.stream, STREAM_QUIET_MS)) {
       source ??= chunk.inferenceSource;
       try {
         text += chunk.text();
@@ -393,16 +423,23 @@ export async function suggestReplies(heard, profile, history, setting, onPartial
   const prompt = repliesPrompt(heard, profile, history, avoid);
   const attempt = (where) =>
     streamReplies(getModel("replies", where, profile.lang), prompt, heard, profile, onPartial);
+  const deviceReady = (await deviceModelStatus(profile.lang)) === "available";
+
+  // "This device only" must never start a silent multi-gigabyte download.
+  if (setting === "device" && !deviceReady) {
+    throw new Error("The on-device model is not downloaded in this browser. Download it in Profile, or switch to Auto.");
+  }
   try {
     return await attempt(setting);
   } catch (err) {
     if (setting !== "auto") throw err;
-    // A cloud quota error can only be helped by the device; anything else by the cloud.
+    // Retry once on the other side, and only where that can help:
+    // a cloud quota error on the device; a failure on the device in the cloud.
+    // With no model on the device the first attempt already was the cloud.
     const other = isQuotaError(err) ? "device" : "cloud";
-    if (other === "device" && (await deviceModelStatus(profile.lang)) !== "available") throw err;
-    if (other === "cloud" && !navigator.onLine) throw err;
+    if (!deviceReady || (other === "cloud" && !navigator.onLine)) throw err;
     console.warn(`[SayForMe] Request failed, retrying ${other === "device" ? "on device" : "in the cloud"}.`, err);
-    return { ...(await attempt(other)), fellBack: true };
+    return attempt(other);
   }
 }
 
@@ -413,9 +450,10 @@ export async function repliesFromAudio(base64, mimeType, profile, history) {
     { inlineData: { data: base64, mimeType } },
   ]);
   const data = parseJson(out.text);
+  const transcript = String(data.transcript || "").trim();
   return {
-    transcript: String(data.transcript || "").trim(),
-    replies: cleanReplies(data.replies),
+    transcript,
+    replies: fixKinds(transcript, cleanReplies(data.replies), { hasProfile: hasProfile(profile) }),
     onDevice: false,
     ms: out.ms,
   };
@@ -436,7 +474,7 @@ function ttsModel(voiceName, locale) {
   const key = `${voiceName}|${locale}`;
   let model = ttsModels.get(key);
   if (!model) {
-    model = getGenerativeModel(getAi(), {
+    const params = {
       model: TTS_MODEL,
       generationConfig: {
         responseModalities: [ResponseModality.AUDIO],
@@ -445,7 +483,8 @@ function ttsModel(voiceName, locale) {
           languageCode: locale,
         },
       },
-    });
+    };
+    model = getGenerativeModel(getAi(), params, { timeout: REQUEST_TIMEOUT_MS });
     ttsModels.set(key, model);
   }
   return model;
