@@ -100,7 +100,7 @@
 
     <dialog id="profile" class="sheet">
       <form method="dialog" id="profileForm">
-        <h2>Your profile</h2>
+        <h2 tabindex="-1" autofocus>Your profile</h2>
         <p class="hint">Replies are written in your voice from this. It is stored only in this browser, and is sent to Gemini when replies are written in the cloud.</p>
 
         <label>Name
@@ -141,7 +141,7 @@
             <button type="button" id="preview">Preview</button>
           </span>
         </label>
-        <p class="hint" id="voiceHint">Natural voices run on this device after a one-time download. Until a voice is ready, or if it cannot be reached, a standard device voice speaks instead.</p>
+        <p class="hint" id="voiceHint">Natural voices run on this device after a one-time download. On phones they can take a few seconds per sentence.</p>
         <label>Where replies are written
           <select name="mode">
             <option value="auto">Auto (this device first, then cloud)</option>
