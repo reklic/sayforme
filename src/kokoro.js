@@ -7,7 +7,11 @@ const MODEL_ID = "onnx-community/Kokoro-82M-v1.0-ONNX";
 
 let tts = null;
 let loading = null;
-let queue = Promise.resolve(); // the model handles one sentence at a time
+// The model handles one sentence at a time. Sentences wait here; one the user
+// has just asked to hear jumps to the front.
+const waiting = [];
+const jobs = new Map(); // key -> { promise, ... } for sentences waiting or running
+let busy = false;
 const listeners = new Set();
 
 export const kokoroReady = () => !!tts;
@@ -50,13 +54,51 @@ export function loadKokoro() {
   return loading;
 }
 
-/** Generate speech. Returns { samples: Float32Array, sampleRate }. */
-export function kokoroSpeak(text, voice, speed = 1) {
-  const job = queue.then(async () => {
-    const model = await loadKokoro();
-    const audio = await model.generate(text, { voice, speed });
-    return { samples: audio.audio, sampleRate: audio.sampling_rate };
+async function pump() {
+  if (busy) return;
+  busy = true;
+  while (waiting.length) {
+    const job = waiting.shift();
+    try {
+      // Audio prepared ahead of time for replies that are no longer on screen is skipped.
+      if (!job.urgent && job.isStale?.()) throw new Error("no longer needed");
+      const model = await loadKokoro();
+      const audio = await model.generate(job.text, { voice: job.voice, speed: job.speed });
+      job.resolve({ samples: audio.audio, sampleRate: audio.sampling_rate });
+    } catch (err) {
+      job.reject(err);
+    } finally {
+      jobs.delete(job.key);
+    }
+  }
+  busy = false;
+}
+
+/**
+ * Generate speech. Returns a promise of { samples: Float32Array, sampleRate }.
+ * `urgent` puts the sentence at the front of the line (the user wants to hear
+ * it now), even if it was already waiting as a prepared-ahead sentence.
+ * `isStale()` lets prepared-ahead sentences be dropped when they stop mattering.
+ */
+export function kokoroSpeak(text, voice, speed = 1, { urgent = false, isStale } = {}) {
+  const key = `${voice}|${speed}|${text}`;
+  const existing = jobs.get(key);
+  if (existing) {
+    if (urgent && !existing.urgent) {
+      existing.urgent = true;
+      const at = waiting.indexOf(existing);
+      if (at > 0) waiting.unshift(...waiting.splice(at, 1));
+    }
+    return existing.promise;
+  }
+  const job = { key, text, voice, speed, urgent, isStale };
+  job.promise = new Promise((resolve, reject) => {
+    job.resolve = resolve;
+    job.reject = reject;
   });
-  queue = job.catch(() => {});
-  return job;
+  jobs.set(key, job);
+  if (urgent) waiting.unshift(job);
+  else waiting.push(job);
+  pump();
+  return job.promise;
 }

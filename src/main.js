@@ -242,6 +242,7 @@ function voiceNote(text) {
 async function prepareKokoro() {
   if (kokoroState === "loading" || kokoroState === "ready" || Date.now() < kokoroRetryAt) return;
   kokoroState = "loading";
+  updatePreviewButton();
   voiceNote("Getting the natural voice ready on this device (one-time download)…");
   try {
     const mod = await kokoro();
@@ -252,35 +253,52 @@ async function prepareKokoro() {
     stop();
     kokoroState = "ready";
     voiceNote("The natural voice is ready. It runs on this device, with no usage limit.");
+    updatePreviewButton();
     prepareReplyAudio();
   } catch (err) {
     kokoroState = "failed";
     kokoroRetryAt = Date.now() + 60000;
+    updatePreviewButton();
     console.warn("[SayForMe] The on-device voice could not be loaded.", err);
     voiceNote("The natural voice could not be loaded here, so a device voice is used.");
   }
 }
 
 /** Speech for one sentence from the on-device voice, cached so a tap plays instantly. */
-function kokoroAudio(text, voiceId, rate) {
+function kokoroAudio(text, voiceId, rate, options = {}) {
   const key = `kokoro|${voiceId}|${rate}|${text}`;
-  let job = voiceCache.get(key);
-  if (!job) {
-    job = kokoro().then((mod) => mod.kokoroSpeak(text, voiceId, rate));
-    job.catch(() => voiceCache.delete(key));
-    if (voiceCache.size > 60) voiceCache.clear();
-    voiceCache.set(key, job);
+  let entry = voiceCache.get(key);
+  if (entry) {
+    // Still waiting in line and the user wants it now: move it to the front.
+    if (options.urgent && !entry.settled) kokoro().then((mod) => mod.kokoroSpeak(text, voiceId, rate, options).catch(() => {}));
+    return entry.promise;
   }
-  return job;
+  entry = { settled: false };
+  entry.promise = kokoro().then((mod) => mod.kokoroSpeak(text, voiceId, rate, options));
+  entry.promise.then(
+    () => (entry.settled = true),
+    () => voiceCache.get(key) === entry && voiceCache.delete(key)
+  );
+  if (voiceCache.size > 80) voiceCache.clear();
+  voiceCache.set(key, entry);
+  return entry.promise;
 }
 
 /**
- * Generate speech for the replies on screen ahead of the tap. This is only done
- * for the on-device voice: it costs nothing and nothing leaves the device.
+ * Generate speech ahead of the tap for the replies on screen and the quick
+ * phrases. This is only done for the on-device voice: it costs nothing and
+ * nothing leaves the device. A reply that has left the screen before its turn
+ * comes is skipped.
  */
 function prepareReplyAudio() {
   if (kokoroState !== "ready" || !profile.voice.startsWith("kokoro:")) return;
-  for (const reply of currentReplies) kokoroAudio(reply.text, profile.voice.slice(7), Number(profile.rate));
+  const voiceId = profile.voice.slice(7);
+  const rate = Number(profile.rate);
+  for (const { text } of currentReplies) {
+    const isStale = () => !currentReplies.some((r) => r.text === text);
+    kokoroAudio(text, voiceId, rate, { isStale }).catch(() => {});
+  }
+  for (const phrase of QUICK[profile.locale.slice(0, 2)] || QUICK.en) kokoroAudio(phrase, voiceId, rate).catch(() => {});
 }
 
 /**
@@ -304,8 +322,15 @@ async function voiceOut(text, { voice, locale, rate, style, onEnd }) {
     }
     unlockAudio(); // must happen inside the tap, before the first await
     try {
-      const audio = await kokoroAudio(text, voice.slice(7), rate);
+      // Replies and quick phrases are prepared ahead, so this is usually instant.
+      // Anything else (a typed sentence) is generated now, at the front of the
+      // line. If that is not quick enough, a device voice speaks at once:
+      // being heard now matters more than the nicer voice.
+      const job = kokoroAudio(text, voice.slice(7), rate, { urgent: true });
+      job.catch(() => {});
+      const audio = await Promise.race([job, new Promise((r) => setTimeout(r, 1500, null))]);
       if (id !== speakId) return;
+      if (!audio) return deviceVoice("");
       playSamples(audio.samples, audio.sampleRate, { onEnd: done });
     } catch (err) {
       console.warn("[SayForMe] On-device voice failed, using a device voice.", err);
@@ -642,9 +667,22 @@ function fillVoices(selected = $("voice").value) {
     ...(device.length ? [group("Voices on this device", device)] : [])
   );
   $("voice").value = [...neural, ...gemini, ...device].some((o) => o.value === selected) ? selected : "";
+  updatePreviewButton();
 }
 
-function previewVoice() {
+/** The button next to the voice list: Download until the chosen voice is on the device, then Preview. */
+function updatePreviewButton() {
+  const needsDownload = $("voice").value.startsWith("kokoro:") && kokoroState !== "ready";
+  $("preview").textContent = !needsDownload ? "Preview" : kokoroState === "loading" ? "Downloading…" : "Download";
+  $("preview").disabled = needsDownload && kokoroState === "loading";
+}
+
+async function previewVoice() {
+  if ($("voice").value.startsWith("kokoro:") && kokoroState !== "ready") {
+    kokoroRetryAt = 0; // an explicit request may retry straight away
+    await prepareKokoro(); // Download: nothing is spoken until the voice is on the device
+    return;
+  }
   const form = $("profileForm");
   const locale = form.elements.locale.value;
   const sample = (QUICK[locale.slice(0, 2)] || QUICK.en).at(-1);
@@ -654,7 +692,7 @@ function previewVoice() {
     locale,
     rate: Number(form.elements.rate.value),
     style: form.elements.style.value.trim(),
-    onEnd: () => ($("preview").disabled = false),
+    onEnd: updatePreviewButton,
   });
 }
 
@@ -687,6 +725,7 @@ $("source").onclick = openProfile;
 $("profileForm").onsubmit = saveProfile;
 $("showLarge").onclick = showLarge;
 $("preview").onclick = previewVoice;
+$("voice").onchange = updatePreviewButton;
 $("profileForm").elements.locale.onchange = () => fillVoices("");
 onVoicesChanged(() => $("profile").open && fillVoices());
 $("show").onclick = () => $("show").close();
