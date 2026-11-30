@@ -308,3 +308,33 @@ export async function playGenerated(bytes, { onEnd } = {}) {
   player.push(bytes);
   player.end();
 }
+
+/** Play raw float samples (what the on-device voice model produces). */
+export function playSamples(samples, sampleRate, { onEnd } = {}) {
+  const ctx = unlockAudio();
+  if (!ctx) throw new Error("This browser cannot play generated audio.");
+  stopAudio();
+  const buffer = ctx.createBuffer(1, samples.length, sampleRate);
+  buffer.copyToChannel(samples, 0);
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(ctx.destination);
+  const handle = {
+    stop() {
+      source.onended = null;
+      try {
+        source.stop();
+      } catch {
+        /* already stopped */
+      }
+      if (playing === handle) playing = null;
+      onEnd?.();
+    },
+  };
+  source.onended = () => {
+    if (playing === handle) playing = null;
+    onEnd?.();
+  };
+  playing = handle;
+  source.start();
+}

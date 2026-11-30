@@ -15,7 +15,7 @@ import { isQuotaError } from "./replies.js";
 import {
   canRecognise, canRecord, listen, record,
   speak, voicesFor, onVoicesChanged,
-  unlockAudio, createPcmPlayer, playGenerated, stopAudio,
+  unlockAudio, createPcmPlayer, playGenerated, playSamples, stopAudio,
 } from "./speech.js";
 
 const $ = (id) => document.getElementById(id);
@@ -36,6 +36,22 @@ const QUICK = {
   fr: ["J'ai besoin d'aide", "Oui", "Non", "Merci", "Un instant, s'il vous plaît", "Pouvez-vous répéter ?", "J'utilise cette application pour parler"],
   ja: ["助けてください", "はい", "いいえ", "ありがとうございます", "少々お待ちください", "もう一度お願いします", "このアプリで話しています"],
 };
+
+// On-device neural voices (Kokoro). English only. The model itself is loaded
+// from src/kokoro.js the first time one of these is used.
+const KOKORO_VOICES = [
+  ["af_heart", "Heart"],
+  ["af_bella", "Bella"],
+  ["af_nicole", "Nicole"],
+  ["am_michael", "Michael"],
+  ["am_fenrir", "Fenrir"],
+  ["am_puck", "Puck"],
+  ["bf_emma", "Emma (British)"],
+  ["bm_george", "George (British)"],
+];
+const kokoro = () => import("./kokoro.js");
+let kokoroState = "idle"; // "idle" | "loading" | "ready" | "failed"
+let kokoroRetryAt = 0; // after a failed load, wait before trying again
 
 // A made-up person, so the app can be tried without typing anything personal.
 const SAMPLE_PROFILE = {
@@ -175,6 +191,7 @@ function replyButton(reply) {
  */
 function showReplies(replies, pending = false) {
   currentReplies = replies;
+  prepareReplyAudio(); // no-op unless the on-device voice is in use
   const box = $("replies");
   const wanted = pending ? Math.max(4, replies.length) : replies.length;
   for (let i = 0; i < wanted; i++) {
@@ -216,6 +233,56 @@ function renderQuick() {
 
 const PACE = { 0.8: "slow, clear pace", 1: "natural pace", 1.2: "brisk pace" };
 
+function voiceNote(text) {
+  $("voiceHint").textContent = text;
+  if (!$("profile").open) setStatus(text);
+}
+
+/** Download and start the on-device voice model (first use only). */
+async function prepareKokoro() {
+  if (kokoroState === "loading" || kokoroState === "ready" || Date.now() < kokoroRetryAt) return;
+  kokoroState = "loading";
+  voiceNote("Getting the natural voice ready on this device (one-time download)…");
+  try {
+    const mod = await kokoro();
+    const stop = mod.onKokoroProgress((p) =>
+      voiceNote(`Downloading the natural voice to this device: ${Math.round(p * 100)}%`)
+    );
+    await mod.loadKokoro();
+    stop();
+    kokoroState = "ready";
+    voiceNote("The natural voice is ready. It runs on this device, with no usage limit.");
+    prepareReplyAudio();
+  } catch (err) {
+    kokoroState = "failed";
+    kokoroRetryAt = Date.now() + 60000;
+    console.warn("[SayForMe] The on-device voice could not be loaded.", err);
+    voiceNote("The natural voice could not be loaded here, so a device voice is used.");
+  }
+}
+
+/** Speech for one sentence from the on-device voice, cached so a tap plays instantly. */
+function kokoroAudio(text, voiceId, rate) {
+  const key = `kokoro|${voiceId}|${rate}|${text}`;
+  let job = voiceCache.get(key);
+  if (!job) {
+    job = kokoro().then((mod) => mod.kokoroSpeak(text, voiceId, rate));
+    job.catch(() => voiceCache.delete(key));
+    if (voiceCache.size > 60) voiceCache.clear();
+    voiceCache.set(key, job);
+  }
+  return job;
+}
+
+/**
+ * Generate speech for the replies on screen ahead of the tap. This is only done
+ * for the on-device voice: it costs nothing and nothing leaves the device.
+ */
+function prepareReplyAudio() {
+  if (kokoroState !== "ready" || !profile.voice.startsWith("kokoro:")) return;
+  for (const reply of currentReplies) kokoroAudio(reply.text, profile.voice.slice(7), Number(profile.rate));
+}
+
 /**
  * Say text with the chosen voice. A Gemini voice ("gemini:Name") is generated in
  * the cloud; if it is unavailable, slow, or the user is offline, a voice on the
@@ -227,6 +294,25 @@ async function voiceOut(text, { voice, locale, rate, style, onEnd }) {
   if ("speechSynthesis" in self) speechSynthesis.cancel();
   const done = () => id === speakId && onEnd?.();
   const deviceVoice = (voiceURI) => speak(text, locale, rate, { voiceURI, onEnd: done });
+
+  // On-device neural voice. While its model downloads (first use only), a
+  // device voice speaks, so the user never waits to be heard.
+  if (voice.startsWith("kokoro:")) {
+    if (kokoroState !== "ready") {
+      prepareKokoro();
+      return deviceVoice("");
+    }
+    unlockAudio(); // must happen inside the tap, before the first await
+    try {
+      const audio = await kokoroAudio(text, voice.slice(7), rate);
+      if (id !== speakId) return;
+      playSamples(audio.samples, audio.sampleRate, { onEnd: done });
+    } catch (err) {
+      console.warn("[SayForMe] On-device voice failed, using a device voice.", err);
+      if (id === speakId) deviceVoice("");
+    }
+    return;
+  }
 
   const geminiVoice = voice.startsWith("gemini:") ? voice.slice(7) : "";
   // Offline, not set up, or the voice model's quota ran out a moment ago: use a device voice.
@@ -545,13 +631,17 @@ function fillVoices(selected = $("voice").value) {
     return g;
   };
   const gemini = isConfigured ? GEMINI_VOICES.map((name) => new Option(name, `gemini:${name}`)) : [];
+  const neural = locale.startsWith("en")
+    ? KOKORO_VOICES.map(([id, name]) => new Option(name, `kokoro:${id}`))
+    : [];
   const device = voicesFor(locale).map((v) => new Option(v.name, v.voiceURI));
   $("voice").replaceChildren(
     new Option("Automatic (device voice)", ""),
-    ...(gemini.length ? [group("Gemini voices (most natural, limited daily use)", gemini)] : []),
+    ...(neural.length ? [group("Natural voices on this device (private, no limit)", neural)] : []),
+    ...(gemini.length ? [group("Gemini voices (cloud, limited daily use)", gemini)] : []),
     ...(device.length ? [group("Voices on this device", device)] : [])
   );
-  $("voice").value = [...gemini, ...device].some((o) => o.value === selected) ? selected : "";
+  $("voice").value = [...neural, ...gemini, ...device].some((o) => o.value === selected) ? selected : "";
 }
 
 function previewVoice() {
@@ -580,6 +670,7 @@ function openProfile() {
 function saveProfile() {
   const form = $("profileForm");
   for (const k of Object.keys(DEFAULT_PROFILE)) profile[k] = form.elements[k].value.trim();
+  if (profile.voice.startsWith("kokoro:")) prepareKokoro().then(prepareReplyAudio);
   save("sayforme.profile", profile);
   document.documentElement.lang = profile.locale.slice(0, 2);
   renderQuick();
@@ -701,4 +792,6 @@ if (isConfigured) initAi();
 // Warm the local model in the background so the first reply is fast.
 if (profile.mode !== "cloud") warmUpDeviceModel(profile.locale.slice(0, 2));
 offerDeviceModel();
+// The on-device voice was chosen earlier: start it now (the model is cached after the first download).
+if (profile.voice.startsWith("kokoro:")) prepareKokoro();
 if (!load("sayforme.welcomed", {}).done && !profile.name && !profile.about) $("welcome").showModal();
