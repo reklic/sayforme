@@ -31,7 +31,7 @@ const QUICK = {
 };
 
 // Label shown above a reply so "yes" and "no" can be found without reading.
-const KIND_LABELS = { yes: "Yes", no: "No", ask: "Ask", me: "About me" };
+const KIND_LABELS = { yes: "Yes", no: "No", ask: "Ask", me: "About me", say: "Neutral" };
 
 const IDLE_PROMPT = "Tap Listen when someone speaks to you.";
 
