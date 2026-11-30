@@ -76,20 +76,214 @@ export async function record({ onEnd, onError, maxMs = 20000 }) {
   return { stop: () => rec.state === "recording" && rec.stop() };
 }
 
-export function speak(text, lang, rate = 1) {
-  if (!canSpeak || !text) return;
+// Voices that ship with operating systems as jokes, effects, or robotic
+// screen-reader voices. They are never offered.
+const UNNATURAL = /^(albert|bad news|bahh|bells|boing|bubbles|cellos|good news|jester|organ|superstar|trinoids|whisper|wobble|zarvox|deranged|hysterical|pipe organ|fred|junior|kathy|ralph|eddy|flo|grandma|grandpa|reed|rocko|sandy|shelley)\b/i;
+const HIGH_QUALITY = /premium|enhanced|natural|neural|siri/i;
+const isGoogle = (v) => /^google/i.test(v.name);
+
+function voiceScore(v, lang) {
+  let score = 0;
+  if (isGoogle(v)) score += 40;
+  if (HIGH_QUALITY.test(v.name)) score += 30;
+  if (v.lang.replace("_", "-") === lang) score += 10; // same region, not just same language
+  if (v.default) score += 5;
+  return score;
+}
+
+/**
+ * Voices offered for a language, most natural first.
+ * Where the browser has Google voices (Chrome), only those are offered: they
+ * sound the most natural. They need a connection, so offline we fall back to
+ * the voices stored on the device. Other browsers (Safari on iPhone) have no
+ * Google voices, so the best system voices are offered there.
+ */
+export function voicesFor(lang) {
+  if (!canSpeak) return [];
+  const base = lang.slice(0, 2);
+  let list = speechSynthesis
+    .getVoices()
+    .filter((v) => v.lang.slice(0, 2) === base && !UNNATURAL.test(v.name));
+  if (!navigator.onLine) {
+    const local = list.filter((v) => v.localService);
+    if (local.length) list = local;
+  }
+  const google = list.filter(isGoogle);
+  if (google.length) list = google;
+  else {
+    const better = list.filter((v) => HIGH_QUALITY.test(v.name));
+    if (better.length) list = better;
+  }
+  return list.sort((a, b) => voiceScore(b, lang) - voiceScore(a, lang));
+}
+
+/** Call back whenever the browser's voice list (which loads late) changes. */
+export function onVoicesChanged(fn) {
+  if (canSpeak) speechSynthesis.addEventListener("voiceschanged", fn);
+}
+
+/**
+ * Say text out loud. `voiceURI` is the voice the user chose; without it the most
+ * natural voice for the language is used. onStart/onEnd let the interface show
+ * that the device is speaking. onEnd always fires once, even on browsers that
+ * drop the end event.
+ */
+export function speak(text, lang, rate = 1, { voiceURI, onStart, onEnd } = {}) {
+  if (!canSpeak || !text) return onEnd?.();
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
   u.lang = lang;
   u.rate = rate;
-  const voices = speechSynthesis.getVoices();
-  const voice =
-    voices.find((v) => v.lang === lang && v.localService) ||
-    voices.find((v) => v.lang === lang) ||
-    voices.find((v) => v.lang.slice(0, 2) === lang.slice(0, 2));
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    clearTimeout(guard);
+    onEnd?.();
+  };
+  // Rough upper bound on speaking time, in case the end event never arrives.
+  const guard = setTimeout(finish, 2500 + (text.length * 110) / rate);
+  u.onstart = () => onStart?.();
+  u.onend = finish;
+  u.onerror = finish;
+  const voices = voicesFor(lang);
+  const voice = voices.find((v) => v.voiceURI === voiceURI) || voices[0];
   if (voice) u.voice = voice;
   speechSynthesis.speak(u);
 }
 
 // Some browsers load voices lazily; touching the list early warms it up.
 if (canSpeak) speechSynthesis.getVoices();
+
+// ---------- playback of generated audio (Gemini voices) ----------
+
+let audioCtx = null;
+let playing = null;
+
+/**
+ * Create or resume the audio context. Call this directly inside a tap handler,
+ * before any await: phones only allow audio that starts from a user gesture.
+ */
+export function unlockAudio() {
+  const Ctx = self.AudioContext || self.webkitAudioContext;
+  if (!Ctx) return null;
+  audioCtx ||= new Ctx();
+  if (audioCtx.state === "suspended") audioCtx.resume();
+  return audioCtx;
+}
+
+export function stopAudio() {
+  try {
+    playing?.stop();
+  } catch {
+    /* already stopped */
+  }
+  playing = null;
+}
+
+/**
+ * Plays raw PCM audio (16-bit little-endian, mono) as it streams in.
+ * push(bytes) schedules each chunk right after the previous one; end() says no
+ * more is coming; onEnd fires when the last chunk has finished playing.
+ */
+export function createPcmPlayer({ sampleRate = 24000, onEnd } = {}) {
+  const ctx = unlockAudio();
+  if (!ctx) throw new Error("This browser cannot play generated audio.");
+  stopAudio();
+  const sources = new Set();
+  let nextTime = 0;
+  let leftover = null; // a chunk can end in the middle of a 2-byte sample
+  let ended = false;
+  let stopped = false;
+  let finished = false;
+
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (playing === player) playing = null;
+    onEnd?.();
+  };
+  const maybeFinish = () => ended && !sources.size && finish();
+
+  const player = {
+    push(bytes) {
+      if (stopped) return;
+      if (leftover) {
+        const joined = new Uint8Array(leftover.length + bytes.length);
+        joined.set(leftover);
+        joined.set(bytes, leftover.length);
+        bytes = joined;
+        leftover = null;
+      }
+      if (bytes.length % 2) {
+        leftover = bytes.slice(-1);
+        bytes = bytes.slice(0, -1);
+      }
+      if (!bytes.length) return;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const samples = new Float32Array(bytes.length / 2);
+      for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
+      const buffer = ctx.createBuffer(1, samples.length, sampleRate);
+      buffer.copyToChannel(samples, 0);
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+      source.onended = () => {
+        sources.delete(source);
+        maybeFinish();
+      };
+      nextTime = Math.max(nextTime, ctx.currentTime + 0.03);
+      source.start(nextTime);
+      nextTime += buffer.duration;
+      sources.add(source);
+    },
+    end() {
+      ended = true;
+      maybeFinish();
+    },
+    stop() {
+      stopped = true;
+      for (const source of sources) {
+        source.onended = null;
+        try {
+          source.stop();
+        } catch {
+          /* already stopped */
+        }
+      }
+      sources.clear();
+      finish();
+    },
+  };
+  playing = player;
+  return player;
+}
+
+/** Play a complete WAV file. onEnd fires when playback finishes or is stopped. */
+export async function playWav(wav, { onEnd } = {}) {
+  const ctx = unlockAudio();
+  if (!ctx) throw new Error("This browser cannot play generated audio.");
+  const buffer = await ctx.decodeAudioData(wav.slice(0)); // decode a copy so the original can be cached
+  stopAudio();
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(ctx.destination);
+  const handle = {
+    stop() {
+      source.onended = null;
+      try {
+        source.stop();
+      } catch {
+        /* already stopped */
+      }
+      if (playing === handle) playing = null;
+      onEnd?.();
+    },
+  };
+  source.onended = () => {
+    if (playing === handle) playing = null;
+    onEnd?.();
+  };
+  playing = handle;
+  source.start();
+}

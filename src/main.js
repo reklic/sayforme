@@ -6,8 +6,15 @@ import {
   deviceModelStatus,
   downloadDeviceModel,
   warmUpDeviceModel,
+  streamSpeech,
+  synthesizeSpeech,
+  GEMINI_VOICES,
 } from "./ai.js";
-import { canRecognise, canRecord, listen, record, speak } from "./speech.js";
+import {
+  canRecognise, canRecord, listen, record,
+  speak, voicesFor, onVoicesChanged,
+  unlockAudio, createPcmPlayer, playWav, stopAudio,
+} from "./speech.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -23,9 +30,21 @@ const QUICK = {
   ru: ["Да", "Нет", "Спасибо", "Одну минуту, пожалуйста", "Повторите, пожалуйста", "Я говорю с помощью этого приложения"],
 };
 
+// Label shown above a reply so "yes" and "no" can be found without reading.
+const KIND_LABELS = { yes: "Yes", no: "No", ask: "Ask", me: "About me" };
+
+const IDLE_PROMPT = "Tap Listen when someone speaks to you.";
+
+const ICONS = {
+  device:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="4" y="4" width="8" height="8" rx="1.6"/><path d="M6.5 1.5v2M9.5 1.5v2M6.5 12.5v2M9.5 12.5v2M1.5 6.5h2M1.5 9.5h2M12.5 6.5h2M12.5 9.5h2"/></svg>',
+  cloud:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M4.6 12.5a3.1 3.1 0 0 1-.4-6.2 4 4 0 0 1 7.7 1 2.6 2.6 0 0 1-.4 5.2z"/></svg>',
+};
+
 // ---------- state ----------
 
-const DEFAULT_PROFILE = { name: "", about: "", people: "", style: "", locale: "en-US", rate: "1", mode: "auto" };
+const DEFAULT_PROFILE = { name: "", about: "", people: "", style: "", locale: "en-US", rate: "1", voice: "", mode: "auto" };
 
 function load(key, fallback) {
   try {
@@ -45,8 +64,16 @@ function save(key, value) {
 let profile = load("sayforme.profile", DEFAULT_PROFILE);
 let history = []; // [{ who: "other" | "me", text }]
 let lastHeard = "";
+let lastSaid = "";
 let session = null; // active listen/record handle
 let requestId = 0;
+let levelTimer = 0;
+let speakId = 0;
+const voiceCache = new Map(); // generated audio, so a repeated phrase plays instantly
+let streamingVoiceWorks = true; // set to false if the voice model refuses to stream
+let voiceQuotaPausedUntil = 0; // after a quota error, stop calling the voice model for a while
+
+const isQuotaError = (err) => /\b429\b|quota|RESOURCE_EXHAUSTED/i.test(String(err?.message || err));
 
 function aiProfile() {
   const lang = profile.locale.slice(0, 2);
@@ -65,35 +92,93 @@ function setHeard(text, cls = "") {
   $("heard").className = `heard-text ${cls}`.trim();
 }
 
-function setSource(onDevice, ms) {
+/** `ms` is the time until the first reply could be tapped; `totalMs` until all were written. */
+function setSource(onDevice, ms, totalMs = ms) {
   const el = $("source");
-  const time = ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`;
-  el.textContent = `${onDevice ? "On device" : "Cloud"} · ${time}`;
-  el.className = `badge ${onDevice ? "device" : "cloud"}`;
+  const fmt = (v) => (v < 1000 ? `${v} ms` : `${(v / 1000).toFixed(1)} s`);
+  const time = fmt(ms);
+  el.title = `First reply after ${fmt(ms)}, all replies after ${fmt(totalMs)}`;
+  el.innerHTML = `${onDevice ? ICONS.device : ICONS.cloud}<span>${onDevice ? "On device" : "Cloud"}</span><time>${time}</time>`;
+  el.className = `source ${onDevice ? "device" : "cloud"}`;
   el.hidden = false;
+  // Replay the pop so a change of source is noticed.
+  void el.offsetWidth;
+  el.classList.add("pop");
 }
 
-function showSkeleton() {
-  $("replies").replaceChildren(
-    ...Array.from({ length: 4 }, () => Object.assign(document.createElement("div"), { className: "skeleton" }))
+/** The whole conversation so far, at the bottom of the page, newest turn first. */
+function renderThread() {
+  $("thread").replaceChildren(
+    ...history
+      .slice(-20)
+      .reverse()
+      .map((t) => {
+        const li = document.createElement("li");
+        li.className = t.who;
+        li.textContent = t.text;
+        return li;
+      })
   );
+  $("threadSection").hidden = !history.length;
 }
 
-function showReplies(replies) {
-  $("replies").replaceChildren(
-    ...replies.map((text) => {
-      const b = document.createElement("button");
-      b.className = "reply";
-      b.textContent = text;
-      b.onclick = () => {
-        say(text);
-        for (const other of $("replies").children) other.classList.remove("spoken");
-        b.classList.add("spoken");
-      };
-      return b;
-    })
-  );
-  $("more").hidden = !replies.length;
+function skeleton() {
+  const d = document.createElement("div");
+  d.className = "skeleton";
+  return d;
+}
+
+function replyButton(reply) {
+  const b = document.createElement("button");
+  b.className = "reply";
+  b.dataset.kind = reply.kind;
+  b.dataset.text = reply.text;
+  if (KIND_LABELS[reply.kind]) {
+    const kind = document.createElement("span");
+    kind.className = "kind";
+    kind.textContent = KIND_LABELS[reply.kind];
+    b.append(kind);
+  }
+  const text = document.createElement("span");
+  text.className = "text";
+  text.textContent = reply.text;
+  const eq = document.createElement("span");
+  eq.className = "eq";
+  eq.setAttribute("aria-hidden", "true");
+  eq.innerHTML = "<i></i><i></i><i></i><i></i>";
+  b.append(text, eq);
+  b.onclick = () => say(reply.text, b);
+  return b;
+}
+
+/**
+ * Show replies. While `pending`, replies that have not arrived yet are shown as
+ * placeholders. Replies already on screen are left untouched, so a reply never
+ * jumps or re-animates under the user's finger while the rest stream in.
+ */
+function showReplies(replies, pending = false) {
+  const box = $("replies");
+  const wanted = pending ? Math.max(4, replies.length) : replies.length;
+  for (let i = 0; i < wanted; i++) {
+    const current = box.children[i];
+    const reply = replies[i];
+    const same = reply
+      ? current?.classList.contains("reply") && current.dataset.text === reply.text && current.dataset.kind === reply.kind
+      : current?.classList.contains("skeleton");
+    if (same) continue;
+    const node = reply ? replyButton(reply) : skeleton();
+    if (current) current.replaceWith(node);
+    else box.append(node);
+  }
+  while (box.children.length > wanted) box.lastChild.remove();
+  $("repliesSection").hidden = !wanted;
+  $("more").hidden = pending || !replies.length;
+}
+
+/** Bring what they said and all four replies into view, above the Listen dock. */
+function focusReplies() {
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  $("heard").closest("section").scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
 }
 
 function renderQuick() {
@@ -111,13 +196,130 @@ function renderQuick() {
 
 // ---------- actions ----------
 
-function say(text) {
+const PACE = { 0.8: "slow, clear pace", 1: "natural pace", 1.2: "brisk pace" };
+
+/**
+ * Say text with the chosen voice. A Gemini voice ("gemini:Name") is generated in
+ * the cloud; if it is unavailable, slow, or the user is offline, a voice on the
+ * device speaks instead, so the user is never left without a voice.
+ */
+async function voiceOut(text, { voice, locale, rate, style, onEnd }) {
+  const id = ++speakId;
+  stopAudio();
+  if ("speechSynthesis" in self) speechSynthesis.cancel();
+  const done = () => id === speakId && onEnd?.();
+  const deviceVoice = (voiceURI) => speak(text, locale, rate, { voiceURI, onEnd: done });
+
+  const geminiVoice = voice.startsWith("gemini:") ? voice.slice(7) : "";
+  // Offline, not set up, or the voice model's quota ran out a moment ago: use a device voice.
+  if (!geminiVoice || !isConfigured || !navigator.onLine || Date.now() < voiceQuotaPausedUntil)
+    return deviceVoice(geminiVoice ? "" : voice);
+
+  unlockAudio(); // must happen inside the tap, before the first await
+  const key = `${geminiVoice}|${locale}|${rate}|${text}`;
+  const request = {
+    voiceName: geminiVoice,
+    locale,
+    style: [style || "warm and conversational", PACE[rate] || PACE[1]].join(", "),
+  };
+  let started = false; // has any generated audio begun to play?
+  let gaveUp = false;
+  const current = () => !gaveUp && id === speakId;
+  const fallBack = (why) => {
+    if (gaveUp) return;
+    gaveUp = true;
+    console.warn("[SayForMe] Gemini voice unavailable, using a device voice.", why);
+    if (isQuotaError(why)) voiceQuotaPausedUntil = Date.now() + 5 * 60 * 1000;
+    if (id !== speakId) return;
+    setStatus(
+      isQuotaError(why)
+        ? "The Gemini voice has reached its usage limit for now, so a voice on this device is speaking instead."
+        : "The Gemini voice was not available, so a voice on this device spoke instead."
+    );
+    deviceVoice("");
+  };
+  // If no sound has started after a few seconds, a device voice takes over.
+  const patience = setTimeout(() => !started && fallBack("timed out"), 6000);
+
+  const cache = (entry) => {
+    if (voiceCache.size > 60) voiceCache.clear();
+    voiceCache.set(key, entry);
+  };
+  const playWhole = async (wav) => {
+    if (!current()) return;
+    await playWav(wav, { onEnd: done });
+    started = true;
+  };
+  const playStream = async (chunks) => {
+    let player = null;
+    const kept = [];
+    for await (const chunk of chunks) {
+      if (!current()) return player?.stop();
+      player ||= createPcmPlayer({ onEnd: done });
+      started = true;
+      player.push(chunk);
+      kept.push(chunk);
+    }
+    if (!player) throw new Error("the stream carried no audio");
+    player.end();
+    return kept;
+  };
+
+  try {
+    const cached = voiceCache.get(key);
+    if (cached?.wav) return await playWhole(cached.wav);
+    if (cached?.chunks) return void (await playStream(cached.chunks));
+
+    if (streamingVoiceWorks) {
+      try {
+        const chunks = await playStream(streamSpeech(text, request));
+        if (chunks) cache({ chunks });
+        return;
+      } catch (err) {
+        if (started) return; // part of it was spoken; do not say it twice
+        if (isQuotaError(err)) throw err; // a second call would only use up more quota
+        console.warn("[SayForMe] Streaming voice failed, trying the non-streaming call.", err);
+        streamingVoiceWorks = false;
+      }
+    }
+    if (!current()) return;
+    const wav = await synthesizeSpeech(text, request);
+    cache({ wav });
+    await playWhole(wav);
+  } catch (err) {
+    if (!started) fallBack(err);
+  } finally {
+    clearTimeout(patience);
+  }
+}
+
+/** Speak a reply. `button` is the reply that was tapped, if any. */
+function say(text, button) {
   text = text.trim();
   if (!text) return;
-  speak(text, profile.locale, Number(profile.rate));
+  for (const other of $("replies").children) other.classList.remove("spoken", "speaking");
+  button?.classList.add("spoken", "speaking");
+  voiceOut(text, {
+    voice: profile.voice,
+    locale: profile.locale,
+    rate: Number(profile.rate),
+    style: profile.style,
+    onEnd: () => button?.classList.remove("speaking"),
+  });
   history.push({ who: "me", text });
-  $("said").textContent = `You said: ${text}`;
+  lastSaid = text;
+  $("saidText").textContent = text;
   $("said").hidden = false;
+  renderThread();
+}
+
+function showLarge() {
+  if (!lastSaid) return;
+  // Shorter replies get bigger type; long ones still fit one screen.
+  const size = Math.max(34, Math.min(88, 520 / Math.sqrt(lastSaid.length)));
+  $("showText").style.setProperty("--size", `${size}px`);
+  $("showText").textContent = lastSaid;
+  $("show").showModal();
 }
 
 function friendly(err) {
@@ -136,6 +338,24 @@ function friendly(err) {
   return msg.length > 160 ? "Something went wrong. Try again." : msg;
 }
 
+/** "idle" | "live" | "busy" */
+function setListenState(state) {
+  const el = $("listen");
+  el.classList.toggle("live", state === "live");
+  el.classList.toggle("busy", state === "busy");
+  $("listenLabel").textContent =
+    state === "live" ? "Listening… tap to stop" : state === "busy" ? "Writing replies…" : "Listen";
+  if (state !== "live") session = null;
+}
+
+/** Make the wave jump when words arrive, then settle. */
+function bumpWave() {
+  const wave = $("listen").querySelector(".wave");
+  wave.style.setProperty("--level", "1");
+  clearTimeout(levelTimer);
+  levelTimer = setTimeout(() => wave.style.setProperty("--level", "0.35"), 420);
+}
+
 async function generate(heard, { remember = true } = {}) {
   heard = heard.trim();
   if (!heard) return;
@@ -143,92 +363,100 @@ async function generate(heard, { remember = true } = {}) {
   lastHeard = heard;
   if (remember) history.push({ who: "other", text: heard });
   setHeard(heard);
-  showSkeleton();
-  $("more").hidden = true;
-  setStatus("Thinking of replies…");
+  renderThread();
+  showReplies([], true);
+  setStatus("");
+  setListenState("busy");
+  focusReplies();
   try {
     // The latest "other" turn is passed separately, so leave it out of the history block.
     const past = history.slice(0, history.map((t) => t.who).lastIndexOf("other"));
-    const out = await suggestReplies(heard, aiProfile(), past, profile.mode);
+    const out = await suggestReplies(heard, aiProfile(), past, profile.mode, (partial) => {
+      if (id === requestId) showReplies(partial, true); // replies appear one by one as they are written
+    });
     if (id !== requestId) return;
     showReplies(out.replies);
-    setSource(out.onDevice, out.ms);
-    setStatus("");
+    setSource(out.onDevice, out.firstMs, out.ms);
   } catch (err) {
     if (id !== requestId) return;
     showReplies([]);
     setStatus(friendly(err), true);
+  } finally {
+    if (id === requestId && !session) setListenState("idle");
   }
 }
 
 async function generateFromAudio(audio) {
   const id = ++requestId;
   setHeard("Transcribing…", "interim");
-  showSkeleton();
-  setStatus("Listening to the recording…");
+  showReplies([], true);
+  setStatus("");
+  setListenState("busy");
   try {
     const out = await repliesFromAudio(audio.base64, audio.mimeType, aiProfile(), history);
     if (id !== requestId) return;
     if (!out.transcript) {
       showReplies([]);
       setHeard("I couldn't hear anything. Try again.", "placeholder");
-      return setStatus("");
+      return;
     }
     lastHeard = out.transcript;
     history.push({ who: "other", text: out.transcript });
     setHeard(out.transcript);
+    renderThread();
     showReplies(out.replies);
     setSource(false, out.ms);
-    setStatus("");
+    focusReplies();
   } catch (err) {
     if (id !== requestId) return;
     showReplies([]);
-    setHeard("Tap Listen when someone speaks to you.", "placeholder");
+    setHeard(IDLE_PROMPT, "placeholder");
     setStatus(friendly(err), true);
+  } finally {
+    if (id === requestId && !session) setListenState("idle");
   }
-}
-
-function setListening(on) {
-  $("listen").classList.toggle("live", on);
-  $("listenLabel").textContent = on ? "Listening… tap to stop" : "Listen";
-  if (!on) session = null;
 }
 
 async function toggleListen() {
   if (session) return session.stop();
+  speakId++;
+  stopAudio();
   if ("speechSynthesis" in self) speechSynthesis.cancel();
   const onError = (msg) => setStatus(msg, true);
 
   if (canRecognise) {
-    setListening(true);
+    setListenState("live");
     setHeard("…", "interim");
     setStatus("");
     try {
       session = listen(profile.locale, {
-        onInterim: (text) => setHeard(text, "interim"),
+        onInterim: (text) => {
+          setHeard(text, "interim");
+          bumpWave();
+        },
         onError,
         onEnd: (text) => {
-          setListening(false);
+          setListenState("idle");
           if (text) generate(text);
-          else setHeard(lastHeard || "Tap Listen when someone speaks to you.", lastHeard ? "" : "placeholder");
+          else setHeard(lastHeard || IDLE_PROMPT, lastHeard ? "" : "placeholder");
         },
       });
     } catch {
-      setListening(false);
+      setListenState("idle");
       onError("Could not start listening. Try again.");
     }
   } else if (canRecord) {
     // No built-in speech recognition (e.g. Firefox): send the audio to cloud Gemini.
-    setListening(true);
+    setListenState("live");
     setHeard("Recording…", "interim");
     session = await record({
-      onError: (msg) => { setListening(false); onError(msg); },
+      onError: (msg) => { setListenState("idle"); onError(msg); },
       onEnd: (audio) => {
-        setListening(false);
+        setListenState("idle");
         if (audio) generateFromAudio(audio);
       },
     });
-    if (!session) setListening(false);
+    if (!session) setListenState("idle");
   } else {
     onError("This browser has no microphone support. Type what they said instead.");
   }
@@ -266,8 +494,43 @@ async function refreshDeviceStatus() {
   $("download").hidden = !(status === "downloadable" && isConfigured);
 }
 
+/** Fill the voice picker for the chosen language, most natural voices first. */
+function fillVoices(selected = $("voice").value) {
+  const locale = $("profileForm").elements.locale.value;
+  const group = (label, options) => {
+    const g = document.createElement("optgroup");
+    g.label = label;
+    g.append(...options);
+    return g;
+  };
+  const gemini = isConfigured ? GEMINI_VOICES.map((name) => new Option(name, `gemini:${name}`)) : [];
+  const device = voicesFor(locale).map((v) => new Option(v.name, v.voiceURI));
+  $("voice").replaceChildren(
+    new Option("Automatic (device voice)", ""),
+    ...(gemini.length ? [group("Natural voices by Gemini (needs internet)", gemini)] : []),
+    ...(device.length ? [group("Voices on this device", device)] : [])
+  );
+  $("voice").value = [...gemini, ...device].some((o) => o.value === selected) ? selected : "";
+}
+
+function previewVoice() {
+  const form = $("profileForm");
+  const locale = form.elements.locale.value;
+  const sample = (QUICK[locale.slice(0, 2)] || QUICK.en)[5];
+  $("preview").disabled = true;
+  voiceOut(sample, {
+    voice: $("voice").value,
+    locale,
+    rate: Number(form.elements.rate.value),
+    style: form.elements.style.value.trim(),
+    onEnd: () => ($("preview").disabled = false),
+  });
+}
+
 function openProfile() {
   const form = $("profileForm");
+  form.elements.locale.value = profile.locale;
+  fillVoices(profile.voice);
   for (const [k, v] of Object.entries(profile)) if (form.elements[k]) form.elements[k].value = v;
   refreshDeviceStatus();
   $("profile").showModal();
@@ -287,12 +550,19 @@ $("listen").onclick = toggleListen;
 $("more").onclick = () => generate(lastHeard, { remember: false });
 $("expand").onclick = expand;
 $("openProfile").onclick = openProfile;
+$("source").onclick = openProfile;
 $("profileForm").onsubmit = saveProfile;
+$("showLarge").onclick = showLarge;
+$("preview").onclick = previewVoice;
+$("profileForm").elements.locale.onchange = () => fillVoices("");
+onVoicesChanged(() => $("profile").open && fillVoices());
+$("show").onclick = () => $("show").close();
 
 $("heardForm").onsubmit = (e) => {
   e.preventDefault();
   generate($("heardInput").value);
   $("heardInput").value = "";
+  $("heardInput").closest("details").open = false;
 };
 $("ownForm").onsubmit = (e) => {
   e.preventDefault();
@@ -302,8 +572,12 @@ $("ownForm").onsubmit = (e) => {
 $("clearChat").onclick = () => {
   history = [];
   lastHeard = "";
+  lastSaid = "";
+  requestId++;
   showReplies([]);
-  setHeard("Tap Listen when someone speaks to you.", "placeholder");
+  renderThread();
+  setStatus("");
+  setHeard(IDLE_PROMPT, "placeholder");
   $("said").hidden = true;
   $("source").hidden = true;
   $("profile").close();
@@ -321,9 +595,15 @@ $("download").onclick = async () => {
   refreshDeviceStatus();
 };
 
+// First visit: say what this is, then offer to set up the profile that makes replies personal.
+$("welcome").addEventListener("close", () => {
+  save("sayforme.welcomed", { done: true });
+  if ($("welcome").returnValue === "setup") openProfile();
+});
+
 $("setup").hidden = isConfigured;
+document.documentElement.lang = profile.locale.slice(0, 2);
+renderQuick();
 // Warm the local model in the background so the first reply is fast.
 if (profile.mode !== "cloud") warmUpDeviceModel(profile.locale.slice(0, 2));
-renderQuick();
-// First visit: ask for the profile, because it is what makes replies personal.
-if (!profile.name && !profile.about) openProfile();
+if (!load("sayforme.welcomed", {}).done && !profile.name && !profile.about) $("welcome").showModal();

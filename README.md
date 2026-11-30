@@ -22,6 +22,10 @@ are hard of hearing.
    conversation.
 3. **Speak.** Tap a reply and the browser's built-in speech synthesis says it.
 
+Each reply is labelled Yes, No, Ask or About me, so the right one can be found
+at a glance. Earlier turns stay on screen as a thread, and **Show large** fills
+the screen with your reply for noisy places.
+
 You can also type a few keywords and tap **Expand** to get a full sentence in
 your style, or use the instant quick phrases, which need no AI and no network.
 
@@ -34,6 +38,7 @@ All AI calls are in [`src/ai.js`](src/ai.js).
 | Reply suggestions, keyword expansion (English, Spanish, Japanese, German, French) | `PREFER_ON_DEVICE` | Conversations and the personal profile stay on the device, it works offline, and it costs nothing. On phones and browsers without a local model the SDK falls back to cloud Gemini automatically. |
 | Reply suggestions in other languages | `PREFER_IN_CLOUD` | The on-device model does not support these languages, so the cloud goes first and the local model is the offline fallback. |
 | Audio fallback (browsers without speech recognition) | `ONLY_IN_CLOUD` | On-device models do not accept audio. Cloud Gemini transcribes and suggests replies in one call. |
+| Natural voice for the chosen reply (optional) | Cloud, Gemini TTS | The reply is spoken by a Gemini text-to-speech voice, styled by the "How you talk" profile field. Offline, or if the call fails, a voice on the device speaks instead. |
 | User setting "This device only" | `ONLY_ON_DEVICE` | A privacy mode: nothing leaves the device. |
 
 The badge in the header shows where each answer came from (`On device` or

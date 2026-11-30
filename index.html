@@ -3,18 +3,19 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#0b0b0f" />
+    <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
     <meta name="description" content="A voice for people who cannot speak. It listens, suggests replies in your own style, and says the one you tap." />
     <title>SayForMe</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%230071e3%27/%3E%3Ccircle cx=%2716%27 cy=%2716%27 r=%276%27 fill=%27white%27/%3E%3C/svg%3E" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%230071e3%27/%3E%3Cg fill=%27white%27%3E%3Crect x=%277%27 y=%2713%27 width=%273%27 height=%276%27 rx=%271.5%27/%3E%3Crect x=%2712%27 y=%279%27 width=%273%27 height=%2714%27 rx=%271.5%27/%3E%3Crect x=%2717%27 y=%276%27 width=%273%27 height=%2720%27 rx=%271.5%27/%3E%3Crect x=%2722%27 y=%2711%27 width=%273%27 height=%2710%27 rx=%271.5%27/%3E%3C/g%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
     <main class="app">
       <header class="bar">
         <h1>SayForMe</h1>
-        <span id="source" class="badge" hidden></span>
-        <button id="openProfile" class="ghost" aria-haspopup="dialog">Profile</button>
+        <button id="source" class="source" hidden aria-label="Where the last answer was written. Opens settings."></button>
+        <button id="openProfile" class="link" aria-haspopup="dialog">Profile</button>
       </header>
 
       <p id="setup" class="notice" hidden>
@@ -34,36 +35,59 @@
         </details>
       </section>
 
-      <section aria-live="polite">
+      <section id="repliesSection" aria-live="polite" hidden>
         <div class="section-head">
           <p class="label">Tap to say</p>
-          <button id="more" class="ghost small" hidden>More options</button>
+          <button id="more" class="link small" hidden>More options</button>
         </div>
         <div id="replies" class="replies"></div>
-        <p id="status" class="status" role="status"></p>
       </section>
+      <p id="status" class="status" role="status"></p>
 
       <section>
-        <p class="label">Say something else</p>
+        <p class="label">Or say something else</p>
         <form id="ownForm" class="row">
-          <input id="ownInput" type="text" autocomplete="off" placeholder="Type words or a full sentence" aria-label="Your own reply" />
-          <button type="button" id="expand" title="Turn keywords into a full sentence">Expand</button>
+          <input id="ownInput" type="text" autocomplete="off" placeholder="A few words or a sentence" aria-label="Your own reply" />
+          <button type="button" id="expand" title="Turn a few words into a full sentence">Expand</button>
           <button type="submit" class="primary">Say</button>
         </form>
         <div id="quick" class="chips"></div>
       </section>
 
-      <p id="said" class="said" hidden></p>
+      <section id="threadSection" hidden>
+        <p class="label">Conversation so far</p>
+        <ol id="thread" class="thread"></ol>
+      </section>
     </main>
 
     <footer class="dock">
+      <div id="said" class="said" hidden>
+        <p><span class="said-label">You said</span> <span id="saidText"></span></p>
+        <button id="showLarge" class="link small">Show large</button>
+      </div>
       <button id="listen" class="listen">
-        <span class="dot" aria-hidden="true"></span>
+        <span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
         <span id="listenLabel">Listen</span>
       </button>
     </footer>
 
-    <dialog id="profile">
+    <!-- First visit: what this is, in three steps. -->
+    <dialog id="welcome" class="sheet welcome">
+      <form method="dialog">
+        <h2 tabindex="-1" autofocus>A voice for when you can't speak.</h2>
+        <ol class="steps">
+          <li><b>Listen</b><span>Tap Listen when someone talks to you. Their words appear in large text.</span></li>
+          <li><b>Tap</b><span>Pick one of four replies written the way you talk.</span></li>
+          <li><b>Speak</b><span>Your phone says it out loud.</span></li>
+        </ol>
+        <div class="stack">
+          <button type="submit" value="setup" class="primary big">Set up my voice</button>
+          <button type="submit" value="skip" class="link">Skip for now</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="profile" class="sheet">
       <form method="dialog" id="profileForm">
         <h2>Your profile</h2>
         <p class="hint">Replies are written in your voice from this. It stays in this browser.</p>
@@ -100,7 +124,14 @@
             </select>
           </label>
         </div>
-        <label>Where AI runs
+        <label>Voice
+          <span class="row">
+            <select name="voice" id="voice"></select>
+            <button type="button" id="preview">Preview</button>
+          </span>
+        </label>
+        <p class="hint">Gemini voices sound the most natural and need an internet connection. If one cannot be reached, a voice on this device speaks instead.</p>
+        <label>Where replies are written
           <select name="mode">
             <option value="auto">Auto (this device first, then cloud)</option>
             <option value="device">This device only (private, offline)</option>
@@ -111,10 +142,16 @@
         <button type="button" id="download" hidden>Download on-device model</button>
 
         <div class="actions">
-          <button type="button" id="clearChat" class="ghost">Clear conversation</button>
+          <button type="button" id="clearChat" class="link">Clear conversation</button>
           <button type="submit" class="primary">Save</button>
         </div>
       </form>
+    </dialog>
+
+    <!-- Hold the phone up: the reply fills the screen for the other person. -->
+    <dialog id="show" class="show">
+      <p id="showText"></p>
+      <span class="hint">Tap anywhere to close</span>
     </dialog>
 
     <script type="module" src="/src/main.js"></script>
