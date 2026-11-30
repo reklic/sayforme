@@ -6,16 +6,18 @@
   --bg: #f5f5f7;
   --card: #ffffff;
   --text: #1d1d1f;
-  --muted: #6e6e73;
+  --muted: #5f5f66;
   --line: #d2d2d7;
-  --accent: #0071e3;
+  /* Text colours are chosen for at least 4.5:1 contrast on the background. */
+  --accent: #0064c8; /* links and labels */
+  --fill: #0064c8; /* filled buttons, white text on top */
   --on-accent: #ffffff;
-  --live: #e0352b;
+  --live: #c5221b;
   /* reply kinds */
-  --yes: #1f9d4c;
-  --no: #d7372f;
-  --ask: #b86e00;
-  --me: #8a3fd1;
+  --yes: #15763a;
+  --no: #c5221b;
+  --ask: #8f5600;
+  --me: #7a35c0;
   --r-lg: 22px;
   --r-md: 14px;
   --spring: cubic-bezier(0.2, 0.9, 0.25, 1.15);
@@ -29,9 +31,10 @@
     --text: #f5f5f7;
     --muted: #98989f;
     --line: #38383a;
-    --accent: #0a84ff;
+    --accent: #4aa3ff;
+    --fill: #0064d6;
     --on-accent: #ffffff;
-    --live: #ff453a;
+    --live: #ff6961;
     --yes: #30d158;
     --no: #ff6961;
     --ask: #ffb340;
@@ -67,7 +70,7 @@ p { margin: 0; }
 .source {
   display: inline-flex; align-items: center; gap: 6px;
   font-size: 13px; font-weight: 600; white-space: nowrap;
-  min-height: 32px; padding: 4px 11px 4px 9px; border-radius: 999px;
+  min-height: 44px; padding: 4px 12px 4px 10px; border-radius: 999px;
   background: color-mix(in srgb, currentColor 12%, transparent); border: 0;
 }
 .source svg { width: 15px; height: 15px; flex: none; }
@@ -78,6 +81,9 @@ p { margin: 0; }
 @keyframes pop { 0% { transform: scale(0.8); opacity: 0; } }
 
 .label { margin-bottom: 8px; font-size: 15px; font-weight: 600; color: var(--muted); }
+.section-head .label { margin-bottom: 0; }
+.section-head { margin-bottom: 2px; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .section-head { display: flex; justify-content: space-between; align-items: baseline; }
 
 .notice {
@@ -85,6 +91,8 @@ p { margin: 0; }
   background: color-mix(in srgb, var(--accent) 12%, var(--card));
 }
 code { font-size: 0.9em; }
+.offer { display: grid; gap: 10px; }
+.offer .row { flex-wrap: wrap; }
 
 /* ---------- conversation so far: below everything, newest turn first ---------- */
 .thread {
@@ -109,10 +117,10 @@ code { font-size: 0.9em; }
 }
 .heard-text.placeholder { color: var(--muted); font-weight: 500; font-size: 22px; line-height: 1.25; letter-spacing: -0.01em; }
 .heard-text.interim { color: var(--muted); }
-.typed { margin-top: 10px; }
-.typed summary { font-size: 15px; color: var(--accent); cursor: pointer; width: fit-content; list-style: none; }
+.typed { margin-top: 2px; }
+.typed summary { font-size: 15px; color: var(--accent); cursor: pointer; width: fit-content; list-style: none; min-height: 44px; display: flex; align-items: center; }
 .typed summary::-webkit-details-marker { display: none; }
-.typed form { margin-top: 10px; }
+.typed form { margin-top: 4px; }
 
 /* ---------- replies ---------- */
 .replies { display: grid; gap: 10px; }
@@ -138,7 +146,7 @@ code { font-size: 0.9em; }
 
 /* The chosen reply: filled while it is being spoken, outlined afterwards. */
 .reply.spoken { box-shadow: inset 0 0 0 2px var(--accent); }
-.reply.speaking { background: var(--accent); color: var(--on-accent); box-shadow: none; }
+.reply.speaking { background: var(--fill); color: var(--on-accent); box-shadow: none; }
 .reply.speaking .kind { color: inherit; opacity: 0.85; }
 
 .eq { display: none; align-items: center; gap: 3px; height: 22px; }
@@ -173,7 +181,7 @@ input, textarea, select {
   width: 100%; font: inherit; color: inherit; background: var(--card);
   border: 1px solid transparent; border-radius: var(--r-md); padding: 13px 14px;
 }
-input::placeholder, textarea::placeholder { color: var(--muted); opacity: 0.8; }
+input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 textarea { resize: vertical; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
@@ -185,14 +193,16 @@ button {
 }
 button:active { transform: scale(0.96); }
 button:disabled { opacity: 0.5; cursor: default; }
-button.primary { background: var(--accent); color: var(--on-accent); }
+button.primary { background: var(--fill); color: var(--on-accent); }
 button.big { min-height: 56px; font-size: 18px; border-radius: 999px; }
+.stack .big + .big { margin-top: 6px; }
 button.link { background: transparent; color: var(--accent); padding: 8px 10px; min-height: 44px; }
-button.small { font-size: 15px; min-height: 32px; padding: 4px 6px; }
+button.small { font-size: 15px; min-height: 44px; padding: 4px 6px; }
 
 .chips { display: flex; gap: 8px; overflow-x: auto; padding: 12px 18px 4px; margin: 0 -18px; scrollbar-width: none; }
 .chips::-webkit-scrollbar { display: none; }
 .chip { white-space: nowrap; border-radius: 999px; padding: 10px 16px; min-height: 44px; font-weight: 500; }
+.chip.urgent { color: var(--live); font-weight: 700; box-shadow: inset 0 0 0 1.5px currentColor; }
 
 /* ---------- bottom dock ---------- */
 .dock {
@@ -211,12 +221,12 @@ button.small { font-size: 15px; min-height: 32px; padding: 4px 6px; }
 
 .listen {
   min-height: 62px; border-radius: 999px; font-size: 20px; letter-spacing: -0.01em;
-  background: var(--accent); color: var(--on-accent);
+  background: var(--fill); color: var(--on-accent);
   display: flex; align-items: center; justify-content: center; gap: 12px;
   transition: background 0.3s, transform 0.15s var(--ease);
 }
-.listen.live { background: var(--live); }
-.listen.busy { background: color-mix(in srgb, var(--accent) 55%, var(--card)); }
+.listen.live { background: #c5221b; }
+.listen.busy { background: var(--fill); } /* only the wave changes, so the label stays readable */
 
 /* The voice wave: still at rest, moving while listening, breathing while thinking. */
 .wave { display: flex; align-items: center; gap: 3.5px; height: 26px; --level: 0.35; }
@@ -254,7 +264,7 @@ dialog::backdrop { background: rgb(0 0 0 / 0.45); -webkit-backdrop-filter: blur(
 .sheet label .row button { font-weight: 600; }
 .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .hint { font-size: 14px; color: var(--muted); }
-.actions { display: flex; justify-content: space-between; gap: 8px; margin-top: 4px; }
+.actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 4px; }
 .stack { display: grid; gap: 4px; }
 
 /* Welcome: the one orchestrated entrance in the app. */
@@ -271,7 +281,7 @@ dialog::backdrop { background: rgb(0 0 0 / 0.45); -webkit-backdrop-filter: blur(
 .steps li::before {
   content: counter(step); grid-row: span 2; align-self: start;
   width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center;
-  background: var(--accent); color: var(--on-accent); font-weight: 700;
+  background: var(--fill); color: var(--on-accent); font-weight: 700;
 }
 .steps b { font-size: 19px; letter-spacing: -0.01em; }
 .steps span { color: var(--muted); font-size: 16px; line-height: 1.35; }

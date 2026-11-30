@@ -9,11 +9,13 @@ import {
   streamSpeech,
   synthesizeSpeech,
   GEMINI_VOICES,
+  initAi,
 } from "./ai.js";
+import { isQuotaError } from "./replies.js";
 import {
   canRecognise, canRecord, listen, record,
   speak, voicesFor, onVoicesChanged,
-  unlockAudio, createPcmPlayer, playWav, stopAudio,
+  unlockAudio, createPcmPlayer, playGenerated, stopAudio,
 } from "./speech.js";
 
 const $ = (id) => document.getElementById(id);
@@ -23,11 +25,24 @@ const LANG_NAMES = {
   de: "German", fr: "French", ja: "Japanese",
 };
 
-// Instant phrases: no AI, no network, always there.
+// Instant phrases: no AI, no network, always there. The first one is urgent
+// and is shown apart from the rest.
 const QUICK = {
-  en: ["Yes", "No", "Thank you", "One moment, please", "Can you repeat that?", "I use this app to speak"],
-  es: ["Sí", "No", "Gracias", "Un momento, por favor", "¿Puede repetirlo?", "Uso esta aplicación para hablar"],
-  ru: ["Да", "Нет", "Спасибо", "Одну минуту, пожалуйста", "Повторите, пожалуйста", "Я говорю с помощью этого приложения"],
+  en: ["I need help", "Yes", "No", "Thank you", "One moment, please", "Can you repeat that?", "I use this app to speak"],
+  es: ["Necesito ayuda", "Sí", "No", "Gracias", "Un momento, por favor", "¿Puede repetirlo?", "Uso esta aplicación para hablar"],
+  ru: ["Мне нужна помощь", "Да", "Нет", "Спасибо", "Одну минуту, пожалуйста", "Повторите, пожалуйста", "Я говорю с помощью этого приложения"],
+  kk: ["Маған көмек керек", "Иә", "Жоқ", "Рақмет", "Бір сәт күте тұрыңызшы", "Қайталап жіберіңізші", "Мен осы қолданба арқылы сөйлеймін"],
+  de: ["Ich brauche Hilfe", "Ja", "Nein", "Danke", "Einen Moment, bitte", "Können Sie das wiederholen?", "Ich spreche mit dieser App"],
+  fr: ["J'ai besoin d'aide", "Oui", "Non", "Merci", "Un instant, s'il vous plaît", "Pouvez-vous répéter ?", "J'utilise cette application pour parler"],
+  ja: ["助けてください", "はい", "いいえ", "ありがとうございます", "少々お待ちください", "もう一度お願いします", "このアプリで話しています"],
+};
+
+// A made-up person, so the app can be tried without typing anything personal.
+const SAMPLE_PROFILE = {
+  name: "Alex",
+  about: "I'm 34 and work as a designer. I lost my voice after throat surgery. I like football and strong coffee.",
+  people: "My wife is Dana. I see Dr. Lee on Tuesdays. I live on Oak Street.",
+  style: "Short, friendly, a bit of humour",
 };
 
 // Label shown above a reply so "yes" and "no" can be found without reading.
@@ -72,8 +87,8 @@ let speakId = 0;
 const voiceCache = new Map(); // generated audio, so a repeated phrase plays instantly
 let streamingVoiceWorks = true; // set to false if the voice model refuses to stream
 let voiceQuotaPausedUntil = 0; // after a quota error, stop calling the voice model for a while
-
-const isQuotaError = (err) => /\b429\b|quota|RESOURCE_EXHAUSTED/i.test(String(err?.message || err));
+let useRecorder = !canRecognise; // set when the browser's speech recognition turns out not to work
+let currentReplies = []; // what is on screen, so "More options" can ask for different ones
 
 function aiProfile() {
   const lang = profile.locale.slice(0, 2);
@@ -90,6 +105,8 @@ function setStatus(text, isError = false) {
 function setHeard(text, cls = "") {
   $("heard").textContent = text;
   $("heard").className = `heard-text ${cls}`.trim();
+  // Screen readers hear the final sentence once, not every interim word.
+  if (!cls) $("live").textContent = `They said: ${text}`;
 }
 
 /** `ms` is the time until the first reply could be tapped; `totalMs` until all were written. */
@@ -97,7 +114,7 @@ function setSource(onDevice, ms, totalMs = ms) {
   const el = $("source");
   const fmt = (v) => (v < 1000 ? `${v} ms` : `${(v / 1000).toFixed(1)} s`);
   const time = fmt(ms);
-  el.title = `First reply after ${fmt(ms)}, all replies after ${fmt(totalMs)}`;
+  el.title = `Written ${onDevice ? "on this device" : "in the cloud"}. First reply after ${fmt(ms)}, all replies after ${fmt(totalMs)}. Opens settings.`;
   el.innerHTML = `${onDevice ? ICONS.device : ICONS.cloud}<span>${onDevice ? "On device" : "Cloud"}</span><time>${time}</time>`;
   el.className = `source ${onDevice ? "device" : "cloud"}`;
   el.hidden = false;
@@ -157,6 +174,7 @@ function replyButton(reply) {
  * jumps or re-animates under the user's finger while the rest stream in.
  */
 function showReplies(replies, pending = false) {
+  currentReplies = replies;
   const box = $("replies");
   const wanted = pending ? Math.max(4, replies.length) : replies.length;
   for (let i = 0; i < wanted; i++) {
@@ -184,9 +202,9 @@ function focusReplies() {
 function renderQuick() {
   const phrases = QUICK[profile.locale.slice(0, 2)] || QUICK.en;
   $("quick").replaceChildren(
-    ...phrases.map((text) => {
+    ...phrases.map((text, i) => {
       const b = document.createElement("button");
-      b.className = "chip";
+      b.className = i === 0 ? "chip urgent" : "chip";
       b.textContent = text;
       b.onclick = () => say(text);
       return b;
@@ -245,9 +263,9 @@ async function voiceOut(text, { voice, locale, rate, style, onEnd }) {
     if (voiceCache.size > 60) voiceCache.clear();
     voiceCache.set(key, entry);
   };
-  const playWhole = async (wav) => {
+  const playWhole = async (bytes) => {
     if (!current()) return;
-    await playWav(wav, { onEnd: done });
+    await playGenerated(bytes, { onEnd: done });
     started = true;
   };
   const playStream = async (chunks) => {
@@ -267,7 +285,7 @@ async function voiceOut(text, { voice, locale, rate, style, onEnd }) {
 
   try {
     const cached = voiceCache.get(key);
-    if (cached?.wav) return await playWhole(cached.wav);
+    if (cached?.whole) return await playWhole(cached.whole);
     if (cached?.chunks) return void (await playStream(cached.chunks));
 
     if (streamingVoiceWorks) {
@@ -283,9 +301,9 @@ async function voiceOut(text, { voice, locale, rate, style, onEnd }) {
       }
     }
     if (!current()) return;
-    const wav = await synthesizeSpeech(text, request);
-    cache({ wav });
-    await playWhole(wav);
+    const whole = await synthesizeSpeech(text, request);
+    cache({ whole });
+    await playWhole(whole);
   } catch (err) {
     if (!started) fallBack(err);
   } finally {
@@ -297,6 +315,11 @@ async function voiceOut(text, { voice, locale, rate, style, onEnd }) {
 function say(text, button) {
   text = text.trim();
   if (!text) return;
+  // Stop listening first, or the microphone would hear the app's own voice.
+  if (session) {
+    (session.abort || session.stop)();
+    setListenState("idle");
+  }
   for (const other of $("replies").children) other.classList.remove("spoken", "speaking");
   button?.classList.add("spoken", "speaking");
   voiceOut(text, {
@@ -328,13 +351,15 @@ function friendly(err) {
   // While developing, show the raw error: it names the exact cause.
   if (import.meta.env.DEV) return msg;
   if (/not configured/i.test(msg)) return msg;
-  if (/app.?check|403|permission/i.test(msg)) {
-    const code = (msg.match(/\(([a-z-]+\/[a-z-]+)\)/gi) || []).join(" ");
-    return `Firebase rejected the request. Check the App Check setup (see README). ${code}`.trim();
-  }
+  if (isQuotaError(err))
+    return "The reply service has reached its usage limit for now. Quick phrases and typing your own reply still work.";
+  if (/timeout|timed out|abort/i.test(msg))
+    return "That took too long. Check your connection and try again. Quick phrases still work.";
+  if (/app.?check|403|permission/i.test(msg))
+    return "The reply service refused the request. Reload the page and try again.";
   if (/on.?device|unavailable|LanguageModel/i.test(msg) && profile.mode === "device")
     return "The on-device model is not available in this browser. Switch to Auto in Profile.";
-  if (!navigator.onLine) return "You are offline and no on-device model is available here.";
+  if (!navigator.onLine) return "You are offline and no on-device model is available here. Quick phrases still work.";
   return msg.length > 160 ? "Something went wrong. Try again." : msg;
 }
 
@@ -356,7 +381,7 @@ function bumpWave() {
   levelTimer = setTimeout(() => wave.style.setProperty("--level", "0.35"), 420);
 }
 
-async function generate(heard, { remember = true } = {}) {
+async function generate(heard, { remember = true, avoid = [] } = {}) {
   heard = heard.trim();
   if (!heard) return;
   const id = ++requestId;
@@ -371,9 +396,16 @@ async function generate(heard, { remember = true } = {}) {
   try {
     // The latest "other" turn is passed separately, so leave it out of the history block.
     const past = history.slice(0, history.map((t) => t.who).lastIndexOf("other"));
-    const out = await suggestReplies(heard, aiProfile(), past, profile.mode, (partial) => {
-      if (id === requestId) showReplies(partial, true); // replies appear one by one as they are written
-    });
+    const out = await suggestReplies(
+      heard,
+      aiProfile(),
+      past,
+      profile.mode,
+      (partial) => {
+        if (id === requestId) showReplies(partial, true); // replies appear one by one as they are written
+      },
+      { avoid }
+    );
     if (id !== requestId) return;
     showReplies(out.replies);
     setSource(out.onDevice, out.firstMs, out.ms);
@@ -424,7 +456,7 @@ async function toggleListen() {
   if ("speechSynthesis" in self) speechSynthesis.cancel();
   const onError = (msg) => setStatus(msg, true);
 
-  if (canRecognise) {
+  if (!useRecorder) {
     setListenState("live");
     setHeard("…", "interim");
     setStatus("");
@@ -434,7 +466,16 @@ async function toggleListen() {
           setHeard(text, "interim");
           bumpWave();
         },
-        onError,
+        onError: (msg, code) => {
+          // Some browsers expose speech recognition that never works (in-app
+          // browsers, unsupported languages). Record audio for Gemini instead.
+          const broken = ["service-not-allowed", "language-not-supported", "network"].includes(code);
+          if (broken && canRecord && isConfigured) {
+            useRecorder = true;
+            return setStatus("Live captions are not available in this browser. Tap Listen again to record instead.");
+          }
+          onError(msg);
+        },
         onEnd: (text) => {
           setListenState("idle");
           if (text) generate(text);
@@ -507,7 +548,7 @@ function fillVoices(selected = $("voice").value) {
   const device = voicesFor(locale).map((v) => new Option(v.name, v.voiceURI));
   $("voice").replaceChildren(
     new Option("Automatic (device voice)", ""),
-    ...(gemini.length ? [group("Natural voices by Gemini (needs internet)", gemini)] : []),
+    ...(gemini.length ? [group("Gemini voices (most natural, limited daily use)", gemini)] : []),
     ...(device.length ? [group("Voices on this device", device)] : [])
   );
   $("voice").value = [...gemini, ...device].some((o) => o.value === selected) ? selected : "";
@@ -516,7 +557,7 @@ function fillVoices(selected = $("voice").value) {
 function previewVoice() {
   const form = $("profileForm");
   const locale = form.elements.locale.value;
-  const sample = (QUICK[locale.slice(0, 2)] || QUICK.en)[5];
+  const sample = (QUICK[locale.slice(0, 2)] || QUICK.en).at(-1);
   $("preview").disabled = true;
   voiceOut(sample, {
     voice: $("voice").value,
@@ -547,7 +588,8 @@ function saveProfile() {
 // ---------- wiring ----------
 
 $("listen").onclick = toggleListen;
-$("more").onclick = () => generate(lastHeard, { remember: false });
+$("more").onclick = () =>
+  generate(lastHeard, { remember: false, avoid: currentReplies.map((r) => r.text) });
 $("expand").onclick = expand;
 $("openProfile").onclick = openProfile;
 $("source").onclick = openProfile;
@@ -595,15 +637,68 @@ $("download").onclick = async () => {
   refreshDeviceStatus();
 };
 
+// Sample profile: try the app without typing anything personal.
+function useSampleProfile() {
+  profile = { ...profile, ...SAMPLE_PROFILE };
+  save("sayforme.profile", profile);
+}
+$("fillSample").onclick = () => {
+  const form = $("profileForm");
+  for (const [k, v] of Object.entries(SAMPLE_PROFILE)) form.elements[k].value = v;
+};
+
 // First visit: say what this is, then offer to set up the profile that makes replies personal.
 $("welcome").addEventListener("close", () => {
   save("sayforme.welcomed", { done: true });
-  if ($("welcome").returnValue === "setup") openProfile();
+  const choice = $("welcome").returnValue;
+  if (choice === "sample") useSampleProfile();
+  if (choice === "setup") openProfile();
+});
+
+// Desktop Chrome that can run the model but has not downloaded it: offer it up
+// front, because otherwise the on-device path stays hidden in Profile.
+async function offerDeviceModel() {
+  if (!isConfigured || profile.mode === "cloud") return;
+  const lang = profile.locale.slice(0, 2);
+  if ((await deviceModelStatus(lang)) !== "downloadable") return;
+  $("deviceOffer").hidden = false;
+  $("deviceOfferNo").onclick = () => ($("deviceOffer").hidden = true);
+  $("deviceOfferGo").onclick = async () => {
+    $("deviceOfferGo").disabled = true;
+    try {
+      await downloadDeviceModel(lang, (p) => {
+        $("deviceOfferText").textContent = `Downloading the on-device model: ${Math.round(p * 100)}%`;
+      });
+      $("deviceOfferText").textContent = "Ready. Replies are now written on this device.";
+      $("deviceOfferGo").hidden = true;
+      $("deviceOfferNo").textContent = "Close";
+      warmUpDeviceModel(lang);
+    } catch (err) {
+      $("deviceOfferText").textContent = friendly(err);
+      $("deviceOfferGo").disabled = false;
+    }
+  };
+}
+
+// Keyboard: Space starts and stops listening, 1 to 4 say a reply.
+document.addEventListener("keydown", (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (document.querySelector("dialog[open]")) return;
+  if (e.target.closest("input, textarea, select, [contenteditable]")) return;
+  if (e.key === " " && !e.target.closest("button, summary, a")) {
+    e.preventDefault();
+    toggleListen();
+  } else if (/^[1-4]$/.test(e.key)) {
+    $("replies").children[Number(e.key) - 1]?.click?.();
+  }
 });
 
 $("setup").hidden = isConfigured;
 document.documentElement.lang = profile.locale.slice(0, 2);
 renderQuick();
+// Load Firebase and App Check now, so the first reply does not wait for them.
+if (isConfigured) initAi();
 // Warm the local model in the background so the first reply is fast.
 if (profile.mode !== "cloud") warmUpDeviceModel(profile.locale.slice(0, 2));
+offerDeviceModel();
 if (!load("sayforme.welcomed", {}).done && !profile.name && !profile.about) $("welcome").showModal();

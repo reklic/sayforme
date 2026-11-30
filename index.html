@@ -14,16 +14,26 @@
     <main class="app">
       <header class="bar">
         <h1>SayForMe</h1>
-        <button id="source" class="source" hidden aria-label="Where the last answer was written. Opens settings."></button>
+        <button id="source" class="source" hidden></button>
         <button id="openProfile" class="link" aria-haspopup="dialog">Profile</button>
       </header>
+
+      <div id="deviceOffer" class="notice offer" hidden>
+        <p id="deviceOfferText">This browser can write replies privately on this device, without sending the conversation to the cloud.</p>
+        <div class="row">
+          <button id="deviceOfferGo" class="primary">Download the on-device model</button>
+          <button id="deviceOfferNo" class="link">Not now</button>
+        </div>
+      </div>
 
       <p id="setup" class="notice" hidden>
         Firebase is not connected yet. Copy <code>.env.example</code> to
         <code>.env.local</code> and fill it in. Quick phrases and typing still work.
       </p>
 
-      <section class="heard" aria-live="polite">
+      <p id="live" class="sr-only" aria-live="polite"></p>
+
+      <section class="heard">
         <p class="label">They said</p>
         <p id="heard" class="heard-text placeholder">Tap Listen when someone speaks to you.</p>
         <details class="typed">
@@ -82,6 +92,7 @@
         </ol>
         <div class="stack">
           <button type="submit" value="setup" class="primary big">Set up my voice</button>
+          <button type="submit" value="sample" class="big">Try with a sample profile</button>
           <button type="submit" value="skip" class="link">Skip for now</button>
         </div>
       </form>
@@ -90,7 +101,7 @@
     <dialog id="profile" class="sheet">
       <form method="dialog" id="profileForm">
         <h2>Your profile</h2>
-        <p class="hint">Replies are written in your voice from this. It stays in this browser.</p>
+        <p class="hint">Replies are written in your voice from this. It is stored only in this browser, and is sent to Gemini when replies are written in the cloud.</p>
 
         <label>Name
           <input name="name" type="text" autocomplete="off" placeholder="Alex" />
@@ -134,7 +145,7 @@
         <label>Where replies are written
           <select name="mode">
             <option value="auto">Auto (this device first, then cloud)</option>
-            <option value="device">This device only (private, offline)</option>
+            <option value="device">This device only (private)</option>
             <option value="cloud">Cloud only</option>
           </select>
         </label>
@@ -142,7 +153,10 @@
         <button type="button" id="download" hidden>Download on-device model</button>
 
         <div class="actions">
-          <button type="button" id="clearChat" class="link">Clear conversation</button>
+          <span>
+            <button type="button" id="clearChat" class="link">Clear conversation</button>
+            <button type="button" id="fillSample" class="link">Fill with a sample</button>
+          </span>
           <button type="submit" class="primary">Save</button>
         </div>
       </form>

@@ -9,7 +9,9 @@ export const canSpeak = "speechSynthesis" in self;
 
 /**
  * Live transcription. Stops by itself after a pause in speech.
- * Returns { stop() }. onEnd(finalText) is always called exactly once.
+ * Returns { stop(), abort() }: stop keeps what was heard, abort discards it.
+ * onEnd(finalText) is always called exactly once. onError(message, code)
+ * receives the browser's error code so the caller can switch to recording.
  */
 export function listen(lang, { onInterim, onEnd, onError }) {
   const rec = new Recognition();
@@ -34,14 +36,21 @@ export function listen(lang, { onInterim, onEnd, onError }) {
     if (e.error === "no-speech" || e.error === "aborted") return;
     failed = true;
     onError(
-      e.error === "not-allowed" || e.error === "service-not-allowed"
+      e.error === "not-allowed"
         ? "Microphone access was blocked. Allow it in the browser settings."
-        : `Speech recognition failed (${e.error}).`
+        : "Speech recognition is not available right now.",
+      e.error
     );
   };
   rec.onend = () => onEnd(failed ? "" : latest);
   rec.start();
-  return { stop: () => rec.stop() };
+  return {
+    stop: () => rec.stop(),
+    abort: () => {
+      failed = true; // discard what was heard
+      rec.abort();
+    },
+  };
 }
 
 /**
@@ -286,4 +295,16 @@ export async function playWav(wav, { onEnd } = {}) {
   };
   playing = handle;
   source.start();
+}
+
+/**
+ * Play audio bytes from the voice model, whichever form they arrive in:
+ * a WAV file (starts with "RIFF") or headerless 16-bit PCM.
+ */
+export async function playGenerated(bytes, { onEnd } = {}) {
+  const isWav = bytes.length > 12 && String.fromCharCode(...bytes.subarray(0, 4)) === "RIFF";
+  if (isWav) return playWav(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), { onEnd });
+  const player = createPcmPlayer({ onEnd });
+  player.push(bytes);
+  player.end();
 }
