@@ -131,6 +131,22 @@ export function onVoicesChanged(fn) {
   if (canSpeak) speechSynthesis.addEventListener("voiceschanged", fn);
 }
 
+let primed = false;
+
+/**
+ * iPhones only allow speech that starts directly inside a tap. Call this at the
+ * start of a tap handler when the real sentence may be spoken a moment later
+ * (after waiting for a generated voice that then turns out to be unavailable):
+ * a silent utterance now keeps speech allowed for the rest of the visit.
+ */
+export function primeSpeech() {
+  if (!canSpeak || primed) return;
+  primed = true;
+  const u = new SpeechSynthesisUtterance(" ");
+  u.volume = 0;
+  speechSynthesis.speak(u);
+}
+
 /**
  * Say text out loud. `voiceURI` is the voice the user chose; without it the most
  * natural voice for the language is used. onStart/onEnd let the interface show
@@ -152,6 +168,7 @@ export function speak(text, lang, rate = 1, { voiceURI, onStart, onEnd } = {}) {
   };
   // Rough upper bound on speaking time, in case the end event never arrives.
   const guard = setTimeout(finish, 2500 + (text.length * 110) / rate);
+  primed = true; // a real utterance unlocks speech just as well
   u.onstart = () => onStart?.();
   u.onend = finish;
   u.onerror = finish;
