@@ -95,25 +95,46 @@ export async function deviceModelStatus(lang = "en") {
   }
 }
 
+let keepAlive = null; // an open session keeps the model in memory between requests
+let warming = null;
+const warmedFor = new Set();
+
 /**
- * Load the on-device model into memory ahead of the first conversation turn.
- * The first on-device request is otherwise slow (cold start of ~20 s).
+ * Get the on-device model ready ahead of the first conversation turn, so the
+ * first reply does not pay for loading it (about 20 s cold).
+ * 1. Opens a session and keeps it open, which keeps the model in memory.
+ * 2. Runs one small request through the same Firebase AI Logic path that real
+ *    replies use (same language, same structured-output schema), so that path
+ *    is compiled and ready too.
  * Only runs when the model is already downloaded, so it never triggers a download.
  */
-export async function warmUpDeviceModel(lang = "en") {
-  if ((await deviceModelStatus(lang)) !== "available") return false;
+export function warmUpDeviceModel(lang = "en") {
   const l = ON_DEVICE_LANGS.includes(lang) ? lang : "en";
-  try {
-    const session = await self.LanguageModel.create({
-      expectedInputs: [{ type: "text", languages: [l] }],
-      expectedOutputs: [{ type: "text", languages: [l] }],
-    });
-    await session.prompt("Hi");
-    session.destroy();
-    return true;
-  } catch {
-    return false;
-  }
+  if (warmedFor.has(l)) return Promise.resolve(true);
+  warming ||= (async () => {
+    if ((await deviceModelStatus(l)) !== "available") return false;
+    try {
+      const session = await self.LanguageModel.create({
+        expectedInputs: [{ type: "text", languages: [l] }],
+        expectedOutputs: [{ type: "text", languages: [l] }],
+      });
+      await session.prompt("Hi");
+      keepAlive?.destroy?.();
+      keepAlive = session;
+      if (isConfigured) {
+        await getModel("replies", "device", l).generateContent(
+          `Someone said "Hello". Return JSON only: {"replies": ${FOUR_REPLIES}} with four very short greetings.`
+        );
+      }
+      warmedFor.add(l);
+      return true;
+    } catch {
+      return false;
+    }
+  })().finally(() => {
+    warming = null;
+  });
+  return warming;
 }
 
 /**

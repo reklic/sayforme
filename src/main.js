@@ -698,6 +698,8 @@ function saveProfile() {
   const form = $("profileForm");
   for (const k of Object.keys(DEFAULT_PROFILE)) profile[k] = form.elements[k].value.trim();
   if (profile.voice.startsWith("kokoro:")) prepareKokoro();
+  // Switching to an on-device mode or another language: get the model ready now.
+  if (profile.mode !== "cloud") warmUpDeviceModel(profile.locale.slice(0, 2));
   save("sayforme.profile", profile);
   document.documentElement.lang = profile.locale.slice(0, 2);
   renderQuick();
@@ -817,9 +819,11 @@ document.documentElement.lang = profile.locale.slice(0, 2);
 renderQuick();
 // Load Firebase and App Check now, so the first reply does not wait for them.
 if (isConfigured) initAi();
-// Warm the local model in the background so the first reply is fast.
-if (profile.mode !== "cloud") warmUpDeviceModel(profile.locale.slice(0, 2));
+// Get the local model ready in the background so the first reply is fast, even
+// if the user only switches to an on-device mode later. This never downloads
+// anything: it only runs when the model is already on the device.
+const modelReady = warmUpDeviceModel(profile.locale.slice(0, 2));
 offerDeviceModel();
 // The on-device voice was chosen earlier: start it now (the model is cached after the first download).
-if (profile.voice.startsWith("kokoro:")) prepareKokoro();
+if (profile.voice.startsWith("kokoro:")) modelReady.finally(prepareKokoro); // one heavy start-up at a time
 if (!load("sayforme.welcomed", {}).done && !profile.name && !profile.about) $("welcome").showModal();
